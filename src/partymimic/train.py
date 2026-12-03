@@ -12,6 +12,8 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 import time
 
+from ergmt import stage
+
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ON = argparse.BooleanOptionalAction
 
@@ -213,7 +215,12 @@ parser.add_argument("--terrain", action="store_true",
 parser.add_argument("--terrain_soft", type=float, default=0.0,
                     help="edge width (m) of the boxes in the height scan (sigmoid edges: gradients of the scan in x, y "
                          "and heading through the world model); 0: hard edges. Contacts and rewards use the hard boxes")
+stage.add_arguments(parser)
 args = parser.parse_args()
+try:
+    stage_enabled = stage.validate(args)
+except ValueError as exc:
+    parser.error(str(exc))
 if args.kp_skip is None:
     args.kp_skip = args.interface == "sparse5"
 if args.kp_aux is None:
@@ -281,6 +288,7 @@ if args.terrain and not os.path.exists(os.path.join(args.motion_dir or robot.mot
 
     print("terrain_infer:", json.dumps(build_terrain(args.motion_dir or robot.motion_dir, args.robot)), flush=True)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
+roles = stage.make_roles(args, motion) if stage_enabled else None
 motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err)
 if args.terrain:
     print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
@@ -442,11 +450,15 @@ def dr_surgery(ck: dict) -> dict:
     return ck
 
 
+stage_state = None
 if args.resume:
     # needs the full training state: last.pt. "pi" is the Polyak average with --pi_ema (what evaluation uses), so the
     # live policy comes from "pi_live" and the average from "pi_avg"
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
+    stage_state = ck.get("ergmt")
+    if stage_enabled != (stage_state is not None):
+        raise ValueError("use the same Extreme-RGMT switches on resume, or --init to begin another stage")
     check_pruned(ck.get("args", {}), what=args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     pi_l.load_state_dict(ck.get("pi_live", ck["pi"]))
@@ -471,6 +483,9 @@ elif args.init:
     assert "critic" in ck, f"--init {args.init}: no critic (use last.pt)"
     check_pruned(ck.get("args", {}), what=args.init)
     ck = dr_surgery(ck)
+    if stage_enabled:
+        # Match the EMA policy evaluated when the split was generated.
+        ck["pi_live"] = ck["pi"]
     try:
         wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     except RuntimeError as e:
@@ -656,6 +671,8 @@ HOOK_AT = {int(x) for x in os.environ.get("PM_HOOK_AT", "").split(",") if x}
 
 
 def sample_valid_starts(B: int):
+    if expansion is not None:
+        return buffer.starts_at(expansion.age, expansion.env, Hh)
     # fixed-size selection without reading the valid count on the host: stable-sort the valid candidates first (only
     # starts within H frames of a clip end are invalid, < 1% of a large library); fewer than B valid ones (a library of
     # a few short clips) are repeated cyclically
@@ -852,14 +869,22 @@ def policy_step():
     rews, dones = r.detach(), d.detach()
     loss = -J.mean()
     if args.sil > 0:
-        G_rec, rec_ok, a_rec = real_returns(s, xi_n)
-        with torch.no_grad():
-            A = (G_rec - V(critic_input_c(S0, s["f"], xi_n, g0))) * rec_ok
-            SIL_DIAG[0].copy_((A > 0).float().sum() / rec_ok.sum().clamp(min=1))
-            wgt = torch.clamp(A / (A.abs().mean() + 1e-6), 0, args.sil_wmax)
+        if args.star:
+            # Eq. 23 acts on self-imitation weights, leaving SHAC state gradients intact.
+            a_rec = buffer.data["a"][buffer._row(s["age"]), s["env"]]
+            wgt = expansion.adv.clamp(0, args.sil_wmax)
+            SIL_DIAG[0].copy_((wgt > 0).float().mean())
+        else:
+            G_rec, rec_ok, a_rec = real_returns(s, xi_n)
+            with torch.no_grad():
+                A = (G_rec - V(critic_input_c(S0, s["f"], xi_n, g0))) * rec_ok
+                SIL_DIAG[0].copy_((A > 0).float().sum() / rec_ok.sum().clamp(min=1))
+                wgt = torch.clamp(A / (A.abs().mean() + 1e-6), 0, args.sil_wmax)
         l_sil = (wgt * (((As[0] - a_rec) * ALPHA) ** 2).mean(-1)).mean()
         loss = loss + args.sil * l_sil
         SIL_DIAG[1].copy_(l_sil.detach())
+    if args.pace:
+        loss = loss + expansion.consolidation(buffer, motion, mdp, pi, unflatten_state)
     if args.kp_aux > 0:
         q_hat = pi.aux(pi.latent(o_hist0, G_all[0]))
         l_kp = ((q_hat - (motion.q[motion.future_frames(s["f"], K)] - Q0).flatten(1)) ** 2).mean()
@@ -956,7 +981,9 @@ sim_cfg = make_sim(robot)
 mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
-                  div_k=args.div_k, div_tau=args.div_tau)
+                  div_k=0 if stage_enabled else args.div_k, div_tau=args.div_tau, role_sampler=roles)
+expansion = stage.Stage(args, roles, pi_l, stage_state) if stage_enabled else None
+del stage_state
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
 PROFILE = os.environ.get("PM_PROFILE") == "1"  # time the physics substep and the phases of an iteration
@@ -1178,7 +1205,22 @@ class Link:
         return True
 
 
-LEARNER_FNS = ("sample_valid_starts", "real_returns", "_imag_step", "_imag_goals", "_reward_term", "_critic_input",
+@torch.no_grad()
+def score_rollout(data):
+    """STAR uses simulator transitions, with the same reward and bootstrap as SIL."""
+    f = data["f"]
+    frames = f.flatten()
+    state = unflatten_state(data["s"].flatten(0, 1))
+    successor = unflatten_state(data["s1"].flatten(0, 1))
+    xi = normalize_xi(data["xi"].flatten(0, 1))
+    rewards, _ = reward_term(successor, frames + 1, data["a"].flatten(0, 1), data["a_prev"].flatten(0, 1))
+    values = V(critic_input_c(state, frames, xi, motion.goal(frames, K))).view_as(f)
+    end = f[-1] + 1
+    bootstrap = V(critic_input_c(unflatten_state(data["s1"][-1]), end, normalize_xi(data["xi"][-1]), motion.goal(end, K)))
+    return rewards.view_as(f), torch.cat((values, bootstrap.unsqueeze(0)))
+
+
+LEARNER_FNS = ("score_rollout", "sample_valid_starts", "real_returns", "_imag_step", "_imag_goals", "_reward_term", "_critic_input",
                "_critic_loss", "_gae_targets", "_gc_coords", "_gc_scale", "value_grad_targets", "gcons_loss",
                "gated_step", "ema_update", "policy_step", "critic_fit")  # fmt: skip
 
@@ -1226,6 +1268,11 @@ class Pipe:
         a_t = list(wm.parameters()) + list(wm.buffers()) + list(pi.buffers())
         self.a_src, self.a_dst = a_t, list(wm_l.parameters()) + list(wm_l.buffers()) + list(pi_l.buffers())
         self.a_wire = wire_dtypes(wm, list(wm.parameters())) + [t.dtype for t in a_t[len(list(wm.parameters())):]]
+        if args.star:
+            # Match difficulty to the same replay rows, including the pipeline's one-update lag.
+            self.a_src.append(env.bin_fail)
+            self.a_dst.append(learner_fail)
+            self.a_wire.append(env.bin_fail.dtype)
         self.p_src, self.p_dst = list(pi_l.parameters()), list(pi.parameters())
         self.p_wire = wire_dtypes(pi_l, self.p_src)
         self.to_l, self.to_a = Link(dev, ldev), Link(ldev, dev)
@@ -1276,6 +1323,8 @@ class Pipe:
 
 wm_update_g = Graphed(wm_update, lambda: True)
 _ready = lambda: int(pi_avg.n_averaged if pi_avg is not None else 1) > 0  # noqa: E731
+learner_fail = env.bin_fail.to(ldev) if args.star else None
+learner_roles = _to_device(roles, ldev) if args.star else None
 if args.pipeline:
     PL = learner_namespace()
     PIPE = Pipe(PL)
@@ -1292,11 +1341,12 @@ if args.pipeline:
     PIPE.sync_actor(args.warmup_steps)
 log_path = os.path.join(args.log_dir, "train_log.csv")
 log_f = open(log_path, "a")
-if start_it == 0:
+if start_it == 0 or log_f.tell() == 0:
     log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
                 ",pi_lr,pi_mult,nonfinite" + (",wm_skip,v_skip" if args.wm_guard > 0 or args.v_guard > 0 else "")
                 + (",v_sat" if args.v_clip > 0 else "")
-                + (",al_ent,al_top1,al_n_on,al_n_cool,al_noise" if ALLOC is not None else "") + "\n")  # fmt: skip
+                + (",al_ent,al_top1,al_n_on,al_n_cool,al_noise" if ALLOC is not None else "")
+                + ("".join("," + key for key in expansion.metrics()) if expansion else "") + "\n")  # fmt: skip
     log_f.flush()
 LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy LR (x pi_mult)
 LOG_SKIP = "wm_skip" in open(log_path).readline()
@@ -1330,6 +1380,7 @@ if RESUME_CTRL is not None:
     print(f"--resume: LR trigger at {DECAY_AT[0]}", flush=True)
 
 
+pending_rows = args.warmup_steps
 for it in range(start_it, args.iterations):
     if it == args.gc_den_ref_it:
         GC_REF_ON.zero_()
@@ -1356,6 +1407,8 @@ for it in range(start_it, args.iterations):
     if args.pipeline:
         PIPE.recv_pi()
     collect(n, stats)
+    if not args.pipeline:
+        pending_rows += n
     if PROFILE:
         torch.cuda.synchronize()
         PROF_T["collect"] += time.perf_counter() - _t
@@ -1376,6 +1429,12 @@ for it in range(start_it, args.iterations):
         with torch.cuda.device(ldev):
             if args.pipeline:
                 PIPE.recv_actor()
+            if expansion:
+                learner = PL if args.pipeline else globals()
+                expansion.prepare(learner["buffer"], learner["motion"], pending_rows,
+                                  learner_roles, learner_fail, learner["score_rollout"])
+                pending_rows = 0
+            if args.pipeline:
                 pl, ir, gn, surv = policy_step_g()
                 PIPE.send_pi()
                 (vl,) = critic_fit_g()
@@ -1388,6 +1447,7 @@ for it in range(start_it, args.iterations):
         PIPE.recv_actor()
     if args.pipeline:
         PIPE.send_actor(n)
+        pending_rows += n
     if PROFILE:
         torch.cuda.synchronize()
         PROF_T["pi"] += time.perf_counter() - _t
@@ -1414,6 +1474,8 @@ for it in range(start_it, args.iterations):
         AL_DIAG = ALLOC.diag() if ALLOC is not None else None
         if LOG_ALLOC:
             extra += [AL_DIAG[k] for k in ("ent", "top1", "n_learn", "n_stuck", "noise")]
+        stage_metrics = expansion.metrics() if expansion else {}
+        extra.extend(stage_metrics.values())
         log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
         deadline = args.lr_decay_by > 0 and it + 1 >= args.lr_decay_by
         if args.lr_decay_ret > 0 and DECAY_AT[0] is None and (row[12] >= args.lr_decay_ret or deadline):
@@ -1427,6 +1489,7 @@ for it in range(start_it, args.iterations):
               + (" | gcons err {:.3f} cos {:.3f} den {:.3g}".format(*GC_DIAG.tolist()) if GC_ON else "")
               + (" | kp_aux rms {:.4f}".format(*KP_DIAG.tolist()) if args.kp_aux > 0 else "")
               + (" | alloc ent {ent:.2f} top {top1:.2f} on {n_learn} cooled {n_stuck}".format(**AL_DIAG) if AL_DIAG is not None else "")
+              + "".join(f" | {key} {value:.5g}" for key, value in stage_metrics.items())
               + (f" | v_sat {float(V_SAT):.3f}" if args.v_clip > 0 else "")
               + (f" | skipped wm {int(WM_SKIP)} v {int(V_SKIP)}" if args.wm_guard > 0 or args.v_guard > 0 else ""), flush=True)  # fmt: skip
         WM_SKIP.zero_(), V_SKIP.zero_()
@@ -1457,6 +1520,8 @@ for it in range(start_it, args.iterations):
                       "env_bins": {"bin_G": env.bin_G.cpu(), "bin_fail": env.bin_fail.cpu(), "bin_w_avg": env.bin_w_avg.cpu()}}  # fmt: skip
         if ALLOC is not None:
             ck["ctrl"]["alloc"] = ALLOC.state_dict()
+        if expansion:
+            ck["ergmt"] = expansion.state_dict()
         last = os.path.join(args.log_dir, "last.pt")
         torch.save(ck, last + ".tmp")
         os.replace(last + ".tmp", last)

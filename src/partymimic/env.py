@@ -108,7 +108,7 @@ class TrackingSim:
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
-                 div_tau: float = 0.5):  # fmt: skip
+                 div_tau: float = 0.5, role_sampler=None):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -171,6 +171,7 @@ class TrackingSim:
         self.bin_G = torch.full((motion.num_bins,), 0.0, device=dev)
         self.bin_w_avg = torch.full((motion.num_bins,), 1.0 / motion.num_bins, device=dev)
         # InstantTrack: share of resets sent one bin before recent failure points (per-bin termination rate)
+        self.role_sampler = role_sampler
         self.fail_reset = fail_reset
         # train.py --reset_alloc lp: an alloc.Allocator's share (alloc_lambda) is mixed into the reset distribution; with
         # alloc set but alloc_lambda 0 it only records the reset shares (--start_alloc)
@@ -246,7 +247,9 @@ class TrackingSim:
             return
         n = len(env_ids)
         dev = self.device
-        if frames is None:
+        if frames is None and self.role_sampler is not None:
+            frames, bins = self.role_sampler.sample(env_ids, self.bin_fail)
+        elif frames is None:
             frames, bins = self.sample_frames(n)
         else:
             bins = self.motion.frame_bin[frames]
@@ -295,7 +298,9 @@ class TrackingSim:
         N, dev, m, c = self.N, self.device, self.motion, self.spec.dr
         d = mask
         d1 = d.unsqueeze(-1)
-        if frames is None:
+        if frames is None and self.role_sampler is not None:
+            frames, bins = self.role_sampler.sample(torch.arange(N, device=dev), self.bin_fail)
+        elif frames is None:
             frames, bins = self.sample_frames(N, gate=d.any())
         else:
             bins = m.frame_bin[frames]
@@ -362,6 +367,12 @@ class TrackingSim:
         data.mocap_pos[w, mc] = pos
         data.mocap_quat[w, mc] = quat
 
+    def _update_acquisition_failures(self, f, term, done):
+        # Extreme-RGMT Eq. 12. Consolidation episodes never affect acquisition difficulty.
+        n = self.role_sampler.n_acq
+        bins, visited = self.role_sampler.exits(f, done)
+        self.bin_fail.copy_(_bin_ema_w(self.bin_fail, bins, term[:n].float(), visited, 0.9))
+
     def step_tail_masked(self, out: dict) -> dict:
         """step_tail() without host-side ids (capturable): bin statistics of the ended episodes and reset_masked. Instead
         of per-episode tensors, out gets n_done and the sums ep_len_sum / ep_ret_norm_sum over the ended episodes."""
@@ -371,7 +382,9 @@ class TrackingSim:
         boot = torch.where(term, 0.0, (self.gamma**T) * (self.ep_ret / T) / (1 - self.gamma))
         G = self.ep_disc_ret + boot
         self.bin_G.copy_(_bin_ema_w(self.bin_G, self.start_bin, G, dw, 0.8))
-        if self.fail_reset > 0:
+        if self.role_sampler is not None:
+            self._update_acquisition_failures(f, term, dw)
+        elif self.fail_reset > 0:
             fb = self.motion.frame_bin[f.clamp(max=self.motion.num_frames - 1)]
             bf = torch.where(done.any(), self.bin_fail * 0.999, self.bin_fail)
             self.bin_fail.copy_(_bin_ema_w(bf, fb, term.float(), dw, 0.9))
@@ -507,6 +520,8 @@ class TrackingSim:
         """Episode ends of a training step: bin statistics and resets of the ended episodes (host-side ids)."""
         done, term, f = out["done"], out["term"], out["f"]
         ids = done.nonzero(as_tuple=False).squeeze(-1)
+        if self.role_sampler is not None:
+            self._update_acquisition_failures(f, term, done.float())
         if len(ids) > 0:
             # bin return estimate; truncated episodes bootstrap with their mean reward
             T = self.ep_step[ids].float()
@@ -514,7 +529,7 @@ class TrackingSim:
             G = self.ep_disc_ret[ids] + boot
             b = self.start_bin[ids]
             self.bin_G.copy_(_bin_ema(self.bin_G, b, G, 0.8))
-            if self.fail_reset > 0:
+            if self.role_sampler is None and self.fail_reset > 0:
                 # termination rate of the bin where each episode ended (decays toward 0 as bins are mastered)
                 fb = self.motion.frame_bin[f[ids].clamp(max=self.motion.num_frames - 1)]
                 self.bin_fail.mul_(0.999)  # bins no episode ends in any more fade out
