@@ -216,6 +216,8 @@ the robot's joint order (`src/partymimic/<robot>/`), and the pelvis pose as the 
 
 ## Train
 
+For optional Stage II motion stratification, PACE and STAR ablations, see the [Extreme-RGMT recipe](docs/ergmt.md).
+
 The defaults of `partymimic.train` are the PartyMimic recipe:
 
 ```bash
