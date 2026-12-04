@@ -4,13 +4,12 @@ import argparse
 import csv
 import math
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 import torch
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,7 +25,8 @@ def run(args, mode: str, directory: Path, checkpoint: Path, resume: bool = False
         flags.append("--star")
     if args.pipeline:
         flags.append("--pipeline")
-    steps = 16 if resume else 8
+    previous = torch.load(checkpoint, map_location="cpu", weights_only=True) if resume else None
+    steps = (previous["iteration"] if resume else 0) + 8
     cmd = [
         "bash", "scripts/train.sh", str(directory), "--robot", "g1mj", "--motion_dir", str(args.motion_dir),
         "--resume" if resume else "--init", str(checkpoint), "--num_envs", "128", "--buffer_steps", "96",
@@ -51,6 +51,16 @@ def run(args, mode: str, directory: Path, checkpoint: Path, resume: bool = False
     saved = directory / "last.pt"
     state = torch.load(saved, map_location="cpu", weights_only=True)
     assert state["iteration"] == steps
+    if resume:
+        assert state["pi_avg"]["n_averaged"] > previous["pi_avg"]["n_averaged"]
+        assert state["ctrl"]["decay_at"] == previous["ctrl"]["decay_at"]
+        for model in (state, previous):
+            assert model["opt_wm"]["adam"]["flat_adam"]
+        assert state["opt_wm"]["adam"]["step"] > previous["opt_wm"]["adam"]["step"]
+        assert state["opt_v"]["step"] > previous["opt_v"]["step"]
+        def actor_step(ck):
+            return next(iter(ck["opt_pi"]["adam"]["state"].values()))["step"]
+        assert actor_step(state) > actor_step(previous)
     if pace == "1":
         base = torch.load(args.ckpt, map_location="cpu", weights_only=True)["pi"]
         ref = state["ergmt"]["pace"]["reference"]
@@ -65,11 +75,12 @@ if __name__ == "__main__":
     for name in ("ckpt", "motion_dir", "split"):
         parser.add_argument("--" + name, type=lambda p: Path(p).resolve(), required=True)
     parser.add_argument("--pipeline", action="store_true")
+    parser.add_argument("--from_native", action="store_true", help="resume the original full Stage I checkpoint")
     parser.add_argument("--modes", nargs="+", choices=[f"{i:03b}" for i in range(8)], default=["111"],
                         help="binary switches in order: stratification, PACE, STAR")
     args = parser.parse_args()
     for mode in args.modes:
         with tempfile.TemporaryDirectory() as tmp:
-            last = run(args, mode, Path(tmp) / "init", args.ckpt)
+            last = run(args, mode, Path(tmp) / "first", args.ckpt, resume=args.from_native)
             if mode == "111":
                 run(args, mode, Path(tmp) / "resume", last, resume=True)

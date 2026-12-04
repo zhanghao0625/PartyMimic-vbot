@@ -53,8 +53,8 @@ def _install_clips(motion: MotionLib, clips: list[dict]) -> None:
     motion.bin_clip = motion.clip_id[motion.bin_start]
 
 
-def load_split(motion: MotionLib, path: str | Path) -> torch.Tensor:
-    """Validate the entire partition before mutating motion. Return True for challenging clips."""
+def load_counts(motion: MotionLib, path: str | Path) -> torch.Tensor:
+    """Validate the entire partition before installing clips and returning trial counts."""
     data = json.loads(Path(path).read_text())
     if data.get("version") != 1 or data.get("fps") != FPS or data.get("repeats") != REPEATS:
         raise ValueError("expected a version 1, 50 Hz, five-rollout Extreme-RGMT split")
@@ -62,16 +62,21 @@ def load_split(motion: MotionLib, path: str | Path) -> torch.Tensor:
     records = data.get("clips")
     if not isinstance(records, list) or len(records) != len(clips):
         raise ValueError("split size does not match the motion library")
-    challenging = []
+    counts = []
     for expected, record in zip(clips, records):
         if not isinstance(record, dict) or any(record.get(k) != v for k, v in expected.items()):
             raise ValueError(f"split does not match the motion library at {expected}")
         successes = record.get("successes")
         if type(successes) is not int or not 0 <= successes <= REPEATS:
             raise ValueError(f"invalid success count at {expected}")
-        challenging.append(successes < MASTERED)
+        counts.append(successes)
     _install_clips(motion, clips)
-    return torch.tensor(challenging, device=motion.device, dtype=torch.bool)
+    return torch.tensor(counts, device=motion.device, dtype=torch.long)
+
+
+def load_split(motion: MotionLib, path: str | Path) -> torch.Tensor:
+    """Return the default challenging mask for consumers of the five-trial split."""
+    return load_counts(motion, path) < MASTERED
 
 
 @torch.no_grad()

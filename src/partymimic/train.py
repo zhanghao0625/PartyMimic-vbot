@@ -457,8 +457,13 @@ if args.resume:
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
     stage_state = ck.get("ergmt")
-    if stage_enabled != (stage_state is not None):
-        raise ValueError("use the same Extreme-RGMT switches on resume, or --init to begin another stage")
+    if stage_state is not None and not stage_enabled:
+        raise ValueError("cannot resume an Extreme-RGMT run without its stage settings")
+    entering_stage = stage_enabled and stage_state is None
+    if entering_stage:
+        if any(ck.get("args", {}).get(k) for k in ("ergmt", "stratify", "pace", "star")):
+            raise ValueError("incomplete Extreme-RGMT checkpoint: missing stage state")
+        print("--resume: entering Stage II with native optimizer and EMA states, fresh sampling statistics", flush=True)
     check_pruned(ck.get("args", {}), what=args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     pi_l.load_state_dict(ck.get("pi_live", ck["pi"]))
@@ -473,7 +478,9 @@ if args.resume:
             print(f"--resume: no pi_avg in {args.resume}; EMA continued from the saved averaged policy 'pi'", flush=True)
     RESUME_CTRL = ck.get("ctrl")
     if RESUME_CTRL is not None:
-        INIT_BINS = {k: v.to(dev) for k, v in RESUME_CTRL["env_bins"].items()}
+        # Stage II counts failures per visited bin and may redefine clip boundaries.
+        if not entering_stage:
+            INIT_BINS = {k: v.to(dev) for k, v in RESUME_CTRL["env_bins"].items()}
     else:
         print(f"--resume: no control state in {args.resume}; LR trigger and reset statistics restart", flush=True)
     # a warm restart either way: the replay buffer, simulator state and random streams are not saved
@@ -982,7 +989,8 @@ mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   div_k=0 if stage_enabled else args.div_k, div_tau=args.div_tau, role_sampler=roles)
-expansion = stage.Stage(args, roles, pi_l, stage_state) if stage_enabled else None
+# Match the frozen consolidation target to the EMA policy used to stratify the library.
+expansion = stage.Stage(args, roles, pi_avg.module if pi_avg is not None else pi_l, stage_state) if stage_enabled else None
 del stage_state
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
@@ -1348,10 +1356,12 @@ if start_it == 0 or log_f.tell() == 0:
                 + (",al_ent,al_top1,al_n_on,al_n_cool,al_noise" if ALLOC is not None else "")
                 + ("".join("," + key for key in expansion.metrics()) if expansion else "") + "\n")  # fmt: skip
     log_f.flush()
-LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy LR (x pi_mult)
-LOG_SKIP = "wm_skip" in open(log_path).readline()
-LOG_VSAT = "v_sat" in open(log_path).readline()
-LOG_ALLOC = "al_ent" in open(log_path).readline()
+with open(log_path) as log_read:
+    log_columns = log_read.readline().strip().split(",")
+LOG_EXTRA = "pi_lr" in log_columns  # lr = base LR; pi_lr = policy LR (x pi_mult)
+LOG_SKIP = "wm_skip" in log_columns
+LOG_VSAT = "v_sat" in log_columns
+LOG_ALLOC = "al_ent" in log_columns
 # periodic checkpoints hold only the deployed policy (what the evaluators read) and are written by one background writer
 # (a failed write is re-raised in the training loop or at the end, at most 2 queued); last.pt is written at the end
 CKPT_POOL, CKPT_PENDING = ThreadPoolExecutor(max_workers=1), []
@@ -1475,7 +1485,7 @@ for it in range(start_it, args.iterations):
         if LOG_ALLOC:
             extra += [AL_DIAG[k] for k in ("ent", "top1", "n_learn", "n_stuck", "noise")]
         stage_metrics = expansion.metrics() if expansion else {}
-        extra.extend(stage_metrics.values())
+        extra.extend(stage_metrics[k] for k in log_columns if k in stage_metrics)
         log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
         deadline = args.lr_decay_by > 0 and it + 1 >= args.lr_decay_by
         if args.lr_decay_ret > 0 and DECAY_AT[0] is None and (row[12] >= args.lr_decay_ret or deadline):

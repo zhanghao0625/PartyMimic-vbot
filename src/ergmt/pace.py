@@ -9,11 +9,12 @@ from torch import Tensor, nn
 
 
 class Pace:
-    def __init__(self, actor: nn.Module, state: dict | None = None):
+    def __init__(self, actor: nn.Module, state: dict | None = None, *, weight: float | None = None):
         # Keep the base policy and its normalizers independent of live and EMA updates.
         self.reference = copy.deepcopy(actor).eval().requires_grad_(False)
         self.rho = next(actor.parameters()).new_tensor(0.6, dtype=torch.float32)
         self.loss = torch.zeros_like(self.rho)
+        self.fixed_weight = None if weight is None else self.rho.new_tensor(weight)
         if state is not None:
             self.reference.load_state_dict(state["reference"])
             self.rho.copy_(state["rho"])
@@ -30,6 +31,8 @@ class Pace:
 
     @property
     def weight(self) -> Tensor:
+        if self.fixed_weight is not None:
+            return self.fixed_weight
         return (0.3 + 5.0 * (self.rho - 0.6).clamp_min(0)).clamp_max(1.0)
 
     def penalty(self, actor: nn.Module, history: Tensor, goals: Tensor) -> Tensor:

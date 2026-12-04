@@ -34,6 +34,7 @@ def select_pool(
     difficulty: torch.Tensor,
     valid: torch.Tensor,
     top_fraction: float = 0.05,
+    *, stats: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return sampling probabilities and group-normalized advantages, both [T,N].
 
@@ -69,6 +70,8 @@ def select_pool(
     fragment = (episode * done.size(1) + envs).flatten()
     keys = bin_id * size + fragment
     pairs, inverse = torch.unique(keys[hard], sorted=True, return_inverse=True)
+    if stats is not None:
+        stats.update(star_bins=0, star_candidates=0, star_retained=0, star_pool_size=0)
     if not pairs.numel():
         return torch.zeros_like(raw_adv, dtype=raw.dtype), normalized.view_as(raw_adv)
     scores = raw.new_zeros(pairs.shape)
@@ -84,7 +87,8 @@ def select_pool(
     ranks = torch.arange(len(pairs), device=raw.device) - offsets[group_id]
     keep = ranks < (counts.float() * top_fraction).ceil().long().clamp_min(1)[group_id]
     selected = torch.zeros(size, dtype=torch.bool, device=raw.device)
-    selected.index_fill_(0, pairs[order[keep]] % size, True)
+    retained = pairs[order[keep]]
+    selected.index_fill_(0, retained % size, True)
 
     # Eqs. (27), (29)–(30). Include the entire selected fragment, even its
     # easier bins. Each eligible transition receives the fragment mean.
@@ -92,4 +96,8 @@ def select_pool(
     eta.scatter_reduce_(0, fragment, weight, reduce="mean", include_self=False)
     pool = torch.where(selected[fragment] & valid.bool().flatten(), eta[fragment], 0.0)
     pool /= pool.sum().clamp_min(torch.finfo(pool.dtype).tiny)
+    if stats is not None:
+        # Count bin/fragment pairs before deduplication, and eligible transitions after.
+        stats.update(star_bins=len(counts), star_candidates=len(pairs), star_retained=len(retained),
+                     star_pool_size=torch.count_nonzero(pool))
     return pool.view_as(raw_adv), normalized.view_as(raw_adv)

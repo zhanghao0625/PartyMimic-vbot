@@ -23,7 +23,7 @@ class RoleSampler:
     """
 
     def __init__(self, motion: MotionLib, challenging: torch.Tensor | None, num_envs: int,
-                 pace: bool, fraction: float = 0.8):
+                 pace: bool, fraction: float = 0.8, *, mastered: torch.Tensor | None = None):
         if num_envs < 1 or (pace and (num_envs < 2 or not 0 < fraction < 1)):
             raise ValueError("PACE requires at least two environments and 0 < fraction < 1")
         self.n_acq = min(num_envs - 1, max(1, round(num_envs * fraction))) if pace else num_envs
@@ -37,7 +37,14 @@ class RoleSampler:
                 raise ValueError("challenging must contain one boolean per motion clip")
             challenging = challenging.to(usable.device)
             self.acquisition = usable & challenging
-            mastered = usable & ~challenging
+            # Unselected challenging clips must not leak into consolidation.
+            if mastered is None:
+                mastered = ~challenging
+            elif mastered.shape != usable.shape or mastered.dtype != torch.bool:
+                raise ValueError("mastered must contain one boolean per motion clip")
+            mastered = usable & mastered.to(usable.device)
+            if (self.acquisition & mastered).any():
+                raise ValueError("acquisition and mastered clips overlap")
 
         self.mastered = mastered.nonzero(as_tuple=True)[0] if pace else None
         if pace and self.mastered.numel() == 0:
