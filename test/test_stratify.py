@@ -39,7 +39,7 @@ class StratifyTest(unittest.TestCase):
         self.assertEqual([c["start"] for c in clips], [0, 0, 500, 0, 500, 0])
         self.write([dict(c, successes=s) for c, s in zip(clips, [5, 4, 3, 2, 1, 0])])
         difficult = load_split(motion, self.path)
-        self.assertEqual(difficult.tolist(), [False, False, True, True, True, True])
+        self.assertEqual(difficult.tolist(), [False, True, True, True, True, True])
         self.assertEqual(motion.clip_start.tolist(), [0, 501, 1001, 1003, 1503, 2004])
         self.assertEqual(motion.clip_end.tolist(), [500, 1000, 1002, 1502, 2003, 2043])
         self.assertTrue(torch.equal(motion.bin_clip[motion.frame_bin], motion.clip_id))

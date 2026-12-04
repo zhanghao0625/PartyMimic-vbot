@@ -22,11 +22,12 @@ parser.add_argument("--robot", type=str, default="g1mj", help="robot package und
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--seed", type=int, default=0)
-parser.add_argument("--resume", type=str, default=None, help="last.pt of a run to continue")
-parser.add_argument("--init", type=str, default=None,
+start_mode = parser.add_mutually_exclusive_group()
+start_mode.add_argument("--resume", help="continue training from a full last.pt")
+start_mode.add_argument("--init",
                     help="last.pt whose world model, policy and critic start this run (fine-tuning, e.g. on a few clips); "
                          "optimizers, learning-rate control and reset statistics start fresh")
-parser.add_argument("--iterations", type=int, default=12000)
+parser.add_argument("--iterations", type=int, help="cumulative target (default: 12000, or 12000 more in Stage II)")
 parser.add_argument("--ckpt_every", type=int, default=2000)
 parser.add_argument("--ckpt_minutes", type=float, default=0.0, help="also checkpoint every n minutes of training wall-clock")
 parser.add_argument("--max_hours", type=float, default=None, help="stop after this much training wall-clock")
@@ -226,7 +227,6 @@ if args.kp_skip is None:
 if args.kp_aux is None:
     args.kp_aux = 1.0 if args.interface == "sparse5" else 0.0
 assert args.interface == "sparse5" or not (args.kp_skip or args.kp_aux > 0), "--kp_skip / --kp_aux: --interface sparse5 only"
-assert not (args.resume and args.init), "--resume or --init"
 args.v_clip_raw = args.v_clip_raw and args.v_clip > 0  # --v_clip 0 turns both off
 
 import torch
@@ -260,7 +260,6 @@ ldev = "cuda:1" if args.pipeline else dev  # the policy learner's GPU
 if args.dr_torsion == "auto":
     args.dr_torsion = "0.002,0.02" if args.robot.startswith("rp1") else ""
 os.makedirs(args.log_dir, exist_ok=True)
-json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
 
 robot = get_robot(args.robot)
 if args.wrist_payload > 0:
@@ -404,8 +403,6 @@ def load_opt_states(ck: dict):
                 g["lr"] = lr0
 
 
-INIT_BINS = None  # --resume: reset-sampler statistics, copied into the simulator once it exists
-RESUME_CTRL = None  # --resume: the control state of last.pt, applied once the objects exist
 DR_SLICES = ("solref", "kp", "kd", "armature", "damping", "torsion")
 
 
@@ -451,55 +448,47 @@ def dr_surgery(ck: dict) -> dict:
 
 
 stage_state = None
-if args.resume:
-    # needs the full training state: last.pt. "pi" is the Polyak average with --pi_ema (what evaluation uses), so the
-    # live policy comes from "pi_live" and the average from "pi_avg"
-    ck = torch.load(args.resume, map_location=dev, weights_only=False)
-    assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
-    stage_state = ck.get("ergmt")
-    if stage_enabled != (stage_state is not None):
-        raise ValueError("use the same Extreme-RGMT switches on resume, or --init to begin another stage")
-    check_pruned(ck.get("args", {}), what=args.resume)
-    wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
-    pi_l.load_state_dict(ck.get("pi_live", ck["pi"]))
-    load_opt_states(ck)
-    start_it, wall_offset, sim_steps = ck["iteration"], ck["wall_time"], ck["sim_steps"]
+RESUME_CTRL = {}
+checkpoint_path = args.resume or args.init
+ck = torch.load(checkpoint_path, map_location=dev, weights_only=False) if checkpoint_path else None
+if ck is not None:
+    check_pruned(ck.get("args", {}), what=checkpoint_path)
+    if "critic" not in ck:
+        raise ValueError(f"{checkpoint_path}: training requires a full last.pt")
+    if args.init:
+        ck = dr_surgery(ck)
+
+    live = ck.get("pi_live", ck["pi"])
+    wm.load_state_dict(ck["wm"])
+    pi.load_state_dict(live)
+    if args.pipeline:
+        pi_l.load_state_dict(live)
+    critic.load_state_dict(ck["critic"])
+    del live
     if pi_avg is not None:
-        if ck.get("pi_avg") is not None:
+        if args.resume and ck.get("pi_avg") is not None:
             pi_avg.load_state_dict(ck["pi_avg"])
-        else:  # checkpoint of the code before this fix: "pi" holds the average; continue the EMA from it
+        else:
             pi_avg.module.load_state_dict(ck["pi"])
             pi_avg.n_averaged.fill_(1)
-            print(f"--resume: no pi_avg in {args.resume}; EMA continued from the saved averaged policy 'pi'", flush=True)
-    RESUME_CTRL = ck.get("ctrl")
-    if RESUME_CTRL is not None:
-        INIT_BINS = {k: v.to(dev) for k, v in RESUME_CTRL["env_bins"].items()}
-    else:
-        print(f"--resume: no control state in {args.resume}; LR trigger and reset statistics restart", flush=True)
-    # a warm restart either way: the replay buffer, simulator state and random streams are not saved
-    del ck
-elif args.init:
-    ck = torch.load(args.init, map_location=dev, weights_only=False)
-    assert "critic" in ck, f"--init {args.init}: no critic (use last.pt)"
-    check_pruned(ck.get("args", {}), what=args.init)
-    ck = dr_surgery(ck)
-    if stage_enabled:
-        # Match the EMA policy evaluated when the split was generated.
-        ck["pi_live"] = ck["pi"]
-    try:
-        wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
-    except RuntimeError as e:
-        skip = {"log_dir", "motion_dir", "motion_prior", "init", "resume", "iterations", "seed", "ckpt_every", "ckpt_at"}
-        diff = {k: v for k, v in ck.get("args", {}).items() if k not in skip and k in vars(args) and getattr(args, k) != v}
-        raise SystemExit(f"--init {args.init}: the networks differ from this run's ({str(e).splitlines()[0]}); "
-                         f"options of the checkpoint that differ from this run: {diff}") from e
-    pi_l.load_state_dict(ck.get("pi_live", ck["pi"]))
-    if pi_avg is not None:
-        pi_avg.module.load_state_dict(ck["pi"])
-        pi_avg.n_averaged.fill_(1)
-    print(f"--init: weights of {args.init} (it {ck['iteration']})", flush=True)
-    del ck
 
+    if args.resume:
+        stage_state = ck.get("ergmt")
+        RESUME_CTRL = ck.get("ctrl") or {}
+        if stage.entering_stage(ck, stage_enabled):
+            # Stage II uses different clip boundaries and failure statistics.
+            RESUME_CTRL.pop("env_bins", None)
+        load_opt_states(ck)
+        start_it, wall_offset, sim_steps = ck["iteration"], ck["wall_time"], ck["sim_steps"]
+
+args.iterations = stage.iteration_target(args.iterations, start_it, stage_enabled)
+expansion = stage.Stage(args, roles, pi_l, stage_state) if stage_enabled else None
+if args.pace and stage_state is None:
+    # PACE starts from the checkpoint's evaluation policy, even when EMA is disabled.
+    expansion.pace.reference.load_state_dict(ck["pi"])
+del ck, stage_state
+with open(os.path.join(args.log_dir, "args.json"), "w") as config_file:
+    json.dump(vars(args), config_file, indent=2)
 
 # per-component floors on the error normalization (pos, rot, lin vel, ang vel, q, qd increments)
 ERR_FLOOR = torch.cat((torch.full((3,), 3e-3), torch.full((3,), 5e-3), torch.full((3,), 2e-2), torch.full((3,), 5e-2),
@@ -982,8 +971,6 @@ mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   div_k=0 if stage_enabled else args.div_k, div_tau=args.div_tau, role_sampler=roles)
-expansion = stage.Stage(args, roles, pi_l, stage_state) if stage_enabled else None
-del stage_state
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
 PROFILE = os.environ.get("PM_PROFILE") == "1"  # time the physics substep and the phases of an iteration
@@ -999,8 +986,9 @@ if PROFILE:
     torch.cuda.synchronize()
     print(f"profile: physics substep {1000 * (time.perf_counter() - t0) / 200:.2f} ms for {args.num_envs} worlds "
           f"(write_data_to_sim + sim.step + scene.update)", flush=True)
-if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics (episodes already running keep their start)
-    env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
+if "env_bins" in RESUME_CTRL:
+    for name in ("bin_G", "bin_fail", "bin_w_avg"):
+        getattr(env, name).copy_(RESUME_CTRL["env_bins"][name])
 ALLOC = None
 if args.reset_alloc != "none" or args.start_alloc != "none":
     from partymimic.mdp import MAX_STEP_REWARD
@@ -1017,7 +1005,7 @@ if args.reset_alloc != "none" or args.start_alloc != "none":
           f"{ALLOC.feasible_share:.3f}, {ALLOC.n_missing} clips without prior; top {args.cover_m} at <= {args.cover_cap:.0%}, "
           f"keep {args.cover_maint} x peak; resets {args.reset_alloc} (lambda {env.alloc_lambda}), starts "
           f"{args.start_alloc}; best prior: " + "; ".join(ALLOC.unit_names[u] for u in top), flush=True)  # fmt: skip
-    if RESUME_CTRL is not None and "alloc" in RESUME_CTRL:
+    if "alloc" in RESUME_CTRL:
         ALLOC.load_state_dict(RESUME_CTRL["alloc"])
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim)
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
@@ -1340,18 +1328,28 @@ collect(args.warmup_steps, stats)  # the replay buffer is not checkpointed, so a
 if args.pipeline:
     PIPE.sync_actor(args.warmup_steps)
 log_path = os.path.join(args.log_dir, "train_log.csv")
+LOG_SKIP = args.wm_guard > 0 or args.v_guard > 0
+header = (
+    "iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,"
+    "sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr,pi_lr,pi_mult,nonfinite"
+    + (",wm_skip,v_skip" if LOG_SKIP else "")
+    + (",v_sat" if args.v_clip > 0 else "")
+    + (",al_ent,al_top1,al_n_on,al_n_cool,al_noise" if ALLOC is not None else "")
+    + ("".join("," + key for key in expansion.metrics()) if expansion else "")
+)
+# Append only when continuing a run with the same columns.
+if os.path.exists(log_path):
+    with open(log_path) as previous_log:
+        previous_header = previous_log.readline().rstrip()
+    if previous_header and (not args.resume or previous_header != header):
+        archive = os.path.join(args.log_dir, f"train_log.{time.time_ns()}.csv")
+        os.rename(log_path, archive)
+        print(f"Preserved previous training log at {archive}", flush=True)
 log_f = open(log_path, "a")
-if start_it == 0 or log_f.tell() == 0:
-    log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
-                ",pi_lr,pi_mult,nonfinite" + (",wm_skip,v_skip" if args.wm_guard > 0 or args.v_guard > 0 else "")
-                + (",v_sat" if args.v_clip > 0 else "")
-                + (",al_ent,al_top1,al_n_on,al_n_cool,al_noise" if ALLOC is not None else "")
-                + ("".join("," + key for key in expansion.metrics()) if expansion else "") + "\n")  # fmt: skip
+if log_f.tell() == 0:
+    log_f.write(header + "\n")
     log_f.flush()
-LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy LR (x pi_mult)
-LOG_SKIP = "wm_skip" in open(log_path).readline()
-LOG_VSAT = "v_sat" in open(log_path).readline()
-LOG_ALLOC = "al_ent" in open(log_path).readline()
+
 # periodic checkpoints hold only the deployed policy (what the evaluators read) and are written by one background writer
 # (a failed write is re-raised in the training loop or at the end, at most 2 queued); last.pt is written at the end
 CKPT_POOL, CKPT_PENDING = ThreadPoolExecutor(max_workers=1), []
@@ -1374,11 +1372,8 @@ step_acc = 0.0
 agg = {"wm": [], "wm8": [], "pi": [], "v": [], "ir": [], "gn": [], "surv": []}
 # first iteration with a policy update (after --wm_only_iters); a resumed run is past it
 POLICY_START = args.wm_only_iters if (start_it > 0 or args.wm_only_iters == 0) else None
-DECAY_AT = [None]  # --lr_decay_ret: iteration of the trigger
-if RESUME_CTRL is not None:
-    DECAY_AT[0] = RESUME_CTRL["decay_at"]
-    print(f"--resume: LR trigger at {DECAY_AT[0]}", flush=True)
-
+DECAY_AT = [RESUME_CTRL.get("decay_at")]  # --lr_decay_ret trigger iteration
+del RESUME_CTRL
 
 pending_rows = args.warmup_steps
 for it in range(start_it, args.iterations):
@@ -1466,13 +1461,13 @@ for it in range(start_it, args.iterations):
         term_frac = float(sum(float(v) for v in stats["term"]) / max(sum(float(v) for v in stats["done"]), 1))
         row = [it + 1, wall_h, sim_steps, mean(agg["wm"]), mean(agg["wm8"]), mean(agg["pi"]), mean(agg["v"]), mean(agg["ir"]),
                mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean_nn(stats["ep_len"]), mean_nn(stats["ep_ret"]), term_frac, ips, lr]  # fmt: skip
-        extra = [lr * pi_mult, float(pi_mult), int(NONFINITE)] if LOG_EXTRA else []
+        extra = [lr * pi_mult, float(pi_mult), int(NONFINITE)]
         if LOG_SKIP:
             extra += [int(WM_SKIP), int(V_SKIP)]
-        if LOG_VSAT:
+        if args.v_clip > 0:
             extra += [float(V_SAT)]
         AL_DIAG = ALLOC.diag() if ALLOC is not None else None
-        if LOG_ALLOC:
+        if AL_DIAG is not None:
             extra += [AL_DIAG[k] for k in ("ent", "top1", "n_learn", "n_stuck", "noise")]
         stage_metrics = expansion.metrics() if expansion else {}
         extra.extend(stage_metrics.values())

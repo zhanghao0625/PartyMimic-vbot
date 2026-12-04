@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 FPS = 50  # §IV-C and PartyMimic's resampled MotionLib
 CLIP_FRAMES = 10 * FPS
 REPEATS = 5
-MASTERED = 4  # ≥80% successes (§IV-C)
+MASTERED = REPEATS  # Require all five trials to succeed (H2-5).
 HEIGHT_LIMIT = 0.2  # m, §VI-A.1
 
 

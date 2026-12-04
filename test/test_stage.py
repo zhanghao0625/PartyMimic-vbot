@@ -10,7 +10,7 @@ import torch
 from torch import nn
 
 from ergmt.pace import Pace
-from ergmt.stage import Stage, add_arguments, validate
+from ergmt.stage import Stage, add_arguments, entering_stage, iteration_target, validate
 
 
 class Actor(nn.Module):
@@ -46,6 +46,27 @@ class StageTests(unittest.TestCase):
         self.motion = SimpleNamespace(clip_id=torch.zeros(100, dtype=torch.long),
                                       clip_end=torch.tensor([99]), frame_bin=torch.arange(100))
         self.buf = Replay()
+
+    def test_checkpoint_transitions(self):
+        native = {"args": {"pace": False}}
+        saved = {"ergmt": {"signature": {}}}
+        self.assertFalse(entering_stage(native, False))
+        self.assertTrue(entering_stage(native, True))
+        self.assertFalse(entering_stage(saved, True))
+        with self.assertRaisesRegex(ValueError, "stage settings"):
+            entering_stage(saved, False)
+        for flag in ("ergmt", "stratify", "pace", "star"):
+            with self.assertRaisesRegex(ValueError, "missing stage state"):
+                entering_stage({"args": {flag: True}}, True)
+
+    def test_stage_iteration_targets(self):
+        self.assertEqual(iteration_target(None, 0, False), 12000)
+        self.assertEqual(iteration_target(None, 4000, False), 12000)
+        self.assertEqual(iteration_target(None, 0, True), 12000)
+        self.assertEqual(iteration_target(None, 12000, True), 24000)
+        self.assertEqual(iteration_target(24000, 18000, True), 24000)
+        with self.assertRaisesRegex(ValueError, "must exceed"):
+            iteration_target(12000, 12000, True)
 
     def test_all_switch_combinations_and_invalid_configuration(self):
         parser = argparse.ArgumentParser()
@@ -83,6 +104,19 @@ class StageTests(unittest.TestCase):
         self.actor.scale.zero_()
         self.assertEqual(pace.reference.scale.item(), 1)
 
+    def test_resume_checks_role_settings(self):
+        self.args.split = __file__
+        state = Stage(self.args, self.roles, self.actor, None).state_dict()
+        settings = state["signature"]
+        self.assertEqual(settings["acq_fraction"], 0.8)
+        self.assertEqual((settings["hard_max"], settings["mastered_min"]), (4, 5))
+        h2 = {k: v for k, v in settings.items() if k != "acq_fraction"}
+        restored = Stage(self.args, self.roles, self.actor, {**state, "signature": h2})
+        self.assertEqual(restored.signature, settings)
+        for change in ({"acq_fraction": 0.6}, {"acq_fraction": 0.7}, {"hard_max": 3}, {"mastered_min": 4}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "role settings"):
+                Stage(self.args, self.roles, self.actor, {**state, "signature": settings | change})
+
     def test_weight_and_resume(self):
         stage = Stage(self.args, self.roles, self.actor, None)
         pace = stage.pace
@@ -97,6 +131,8 @@ class StageTests(unittest.TestCase):
         self.assertTrue(torch.equal(other.pace.rho, pace.rho))
         pace.rho.fill_(0.9)
         self.assertEqual(float(pace.weight), 1)
+        with self.assertRaisesRegex(ValueError, "missing PACE reference"):
+            Stage(self.args, self.roles, self.actor, {**state, "pace": None})
         self.args.star = False
         with self.assertRaises(ValueError):
             Stage(self.args, self.roles, self.actor, state)

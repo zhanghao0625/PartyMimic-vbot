@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 # Eq. 13 leaves both constants unspecified. PartyMimic records failures as rates in [0, 1].
 FAILURE_CAP = 1.0
 UNIFORM_BASELINE = 0.1
+ACQ_FRACTION = 0.8
 
 
 class RoleSampler:
@@ -22,11 +23,10 @@ class RoleSampler:
     acquisition environments are present. Clip ends in MotionLib are inclusive.
     """
 
-    def __init__(self, motion: MotionLib, challenging: torch.Tensor | None, num_envs: int,
-                 pace: bool, fraction: float = 0.8):
-        if num_envs < 1 or (pace and (num_envs < 2 or not 0 < fraction < 1)):
-            raise ValueError("PACE requires at least two environments and 0 < fraction < 1")
-        self.n_acq = min(num_envs - 1, max(1, round(num_envs * fraction))) if pace else num_envs
+    def __init__(self, motion: MotionLib, challenging: torch.Tensor | None, num_envs: int, pace: bool):
+        if num_envs < 1 or (pace and num_envs < 2):
+            raise ValueError("At least one environment is required, and PACE needs at least two environments")
+        self.n_acq = min(num_envs - 1, round(num_envs * ACQ_FRACTION)) if pace else num_envs
         self.motion = motion
         usable = motion.clip_start < motion.clip_end  # a reset needs at least one transition
         if challenging is None:

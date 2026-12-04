@@ -16,15 +16,20 @@ BASE=logs/g1_p0/last.pt
 MOTIONS=data/motions/g1_mix
 SPLIT=logs/g1_split.json
 
+# 原生续训，从 12,000 步到 24,000 步
+bash scripts/train.sh logs/native_resume --robot g1mj --motion_dir "$MOTIONS" \
+  --resume "$BASE" --pipeline --iterations 24000
+
+# E-RGMT 续训（80% 学习环境，5/5 掌握阈值），先生成分层清单
 PYTHONPATH=src "$PYTHON" -m ergmt.stratify \
   --ckpt "$BASE" --motion_dir "$MOTIONS" --out "$SPLIT" --batch_size 2048 --seed 0
 
 bash scripts/train.sh logs/ergmt_111 --robot g1mj --motion_dir "$MOTIONS" \
-  --init "$BASE" --pipeline --stratify --split "$SPLIT" --pace --star
+  --resume "$BASE" --pipeline --stratify --split "$SPLIT" --pace --star
 ```
 
 `--pipeline` 使用双卡，单卡时省略。测评使用一张卡。所有消融组使用同一个第一阶段模型、训练动作库、
-分层清单和训练预算，每组指定独立日志目录。清单只对启用分层的组传入。独立测评集留给最终验证。
+分层清单和训练预算，建议每组使用独立日志目录。续训时表头一致则追加记录，重新初始化或表头变化时旧日志保留为 `train_log.<时间戳>.csv`。清单只对启用分层的组传入。独立测评集留给最终验证。
 
 | 分层 / PACE / STAR | 追加到训练入口的参数 | 采集与更新 |
 |---|---|---|
@@ -37,19 +42,27 @@ bash scripts/train.sh logs/ergmt_111 --robot g1mj --motion_dir "$MOTIONS" \
 | 110 | `--stratify --split "$SPLIT" --pace` | 学习困难动作，巩固已掌握动作 |
 | 111 | `--stratify --split "$SPLIT" --pace --star` | 困难动作 STAR，巩固已掌握动作 |
 
-任一组件开关都会启用 `--ergmt` 的共同设置，使用第一阶段的测评策略 `pi` 和论文式困难度采样。
-省略所有开关即为原版 PartyMimic，其 `--init` 默认优先加载 `pi_live`。
+任一组件开关都会启用第二阶段采样。省略所有组件和 `--ergmt` 即为原版 PartyMimic。
+
+- 推荐使用 `--resume "$BASE"` 续训，传入完整的 `last.pt` 路径。
+  首次从原生模型进入第二阶段时，恢复 Live Actor、EMA、Critic、世界模型、优化器及学习率控制状态，
+  重新统计分层后的采样数据。开启 PACE 时，冻结起点的测评策略 `pi` 作为参考。
+- `--iterations` 指累计目标。省略时，原生训练以 12,000 步为目标，E-RGMT 从当前步数再训练 12,000 步。
+- 仅加载网络时用 `--init "$BASE"` 替换 `--resume "$BASE"`。两种模式均优先加载
+  `pi_live` 进行采样和训练，缺失时回退到 `pi`。Init 重置优化器、学习率进度和迭代计数。
+
 第二阶段替代原有的 `--fail_reset` 和 `--div_k` 分布，与 LP 分配互斥。分层适用于平地动作库。
 
 ## 论文核对与实现选择
 
 - **分层，§IV-C、§VI-A.1**。按 50 Hz 的重采样结果建立 10 秒虚拟片段，保留短尾，单独剩下的一帧并入前段。
-  每片从首帧开始随机测评 5 次，根部高度误差超过 0.2 m 或数值异常判失败。至少 4 次成功归入已掌握集。
+  每片从首帧开始随机测评 5 次，根部高度误差超过 0.2 m 或数值异常判失败。当前采用 H2-5 的 5/5 阈值，D0–D4 用于学习，D5 用于巩固。
   使用机器人自身的仿真随机化与观测噪声。清单保存源名称、相对起始帧、长度和成功次数。
   分层训练需存在足够长的困难片段，启用 PACE 还需存在已掌握片段。
 - **重置，式 12–13**。沿用 1 秒 bin，学习组在离开时间段或回合结束时统计失败率。
   该论文未给出的参数取 EMA 新样本系数 0.1、上限 1、均匀基线 0.1。无失败记录时均匀采样。
-- **PACE，算法 1、式 14–19**。固定约 80% 环境学习，20% 均匀抽取巩固片段。两组都由当前策略控制，
+- **PACE，算法 1、式 14–19**。开启 PACE 后，约 80% 环境学习，20% 均匀抽取巩固片段。
+  4,096 个环境中有 3,277 个学习、819 个巩固。权重仍动态调整，巩固批量按环境比例计算。两组都由当前策略控制，
   都用于世界模型拟合。学习组负责原有想象回报、SIL 和 Critic，巩固组单独抽取真实历史与指令，
   计算相同输入下当前策略与冻结参考策略之间的动作平方距离，按关节求和再按样本平均。
   论文未定义有效样本的精确过滤方式。这里统计本轮新增、已连续运行至少一个想象时域且当前未结束的真实转移。
@@ -65,17 +78,21 @@ bash scripts/train.sh logs/ergmt_111 --robot g1mj --motion_dir "$MOTIONS" \
 
 ## 恢复与测试
 
-同一组续训时把 `--init "$BASE"` 换成 `--resume logs/ergmt_111/last.pt`，并将 `--iterations`
-设为更大的累计目标。保持开关、清单内容、环境数和动作库一致。完整断点保存冻结策略、比例 EMA、
+原有分层清单记录成功次数，可直接复用。从 60%、70% 学习比例或 4/5 掌握阈值切换时，
+请从原生第一阶段断点启动新配置。第二阶段续训会核对比例和阈值。
+
+同一组续训时改用 `--resume logs/ergmt_111/last.pt`，从该存档恢复原冻结参考策略。
+若中断后要继续到原计划的第 24,000 步，显式指定 `--iterations 24000`。保持开关、清单内容、环境数和动作库一致。完整断点保存冻结策略、比例 EMA、
 优化器和 bin 统计。回放及优先池由新采集数据重建。中间的策略快照用于测评。
 
 ```bash
 PYTHONPATH=src "$PYTHON" -m unittest discover -s test -v
 
-# 在同时包含已掌握、困难片段的小型训练子集上验证全部组合
-"$PYTHON" test/gpu_smoke.py --ckpt "$BASE" --motion_dir "$MOTIONS" --split "$SPLIT" \
+# 测试小型子集时，将 MOTIONS 和 SPLIT 一起换成子集目录和对应清单，确保包含困难与已掌握片段
+"$PYTHON" test/gpu_smoke.py --resume "$BASE" --motion_dir "$MOTIONS" --split "$SPLIT" \
   --pipeline --modes 000 001 010 011 100 101 110 111
 ```
 
-GPU 测试调用训练入口，每组运行 8 次更新，全开组再从断点继续 8 次，输出存放于临时目录。
+上例从原生模型续训，每组运行 8 次更新，全开组再从断点继续 8 次，输出存放于临时目录。
+将 `--resume` 换成 `--init` 可验证仅载入网络的路径。
 分层成功率和训练日志中的终止比例口径不同。比较策略时应固定清单，分别复测已掌握集、困难集及独立测评集。

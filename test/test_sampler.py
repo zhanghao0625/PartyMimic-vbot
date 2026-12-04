@@ -50,8 +50,8 @@ class TestRoleSampler(unittest.TestCase):
         self.assertTrue((bins == 1).float().mean() > 0.75)
 
     def test_uniform_mastered_clips_despite_unequal_lengths(self):
-        sampler = RoleSampler(self.motion, self.challenging, 8192, True, fraction=0.5)
-        frames, bins = sampler.sample(torch.arange(4096, 8192), self.failures)
+        sampler = RoleSampler(self.motion, self.challenging, 8192, True)
+        frames, bins = sampler.sample(torch.arange(sampler.n_acq, 8192), self.failures)
         self.assertTrue((self.motion.bin_clip[bins] != 0).all())
         self.assertAlmostEqual((frames == 101).float().mean().item(), 0.5, delta=0.05)
         self.assertTrue((frames < 155).all())
@@ -75,6 +75,10 @@ class TestRoleSampler(unittest.TestCase):
         bins, exits = sampler.exits(torch.tensor([0, 49, 55, 99, 101]), torch.tensor([0, 0, 1, 1, 1]))
         self.assertEqual(bins.tolist(), [0, 0, 1, 1])
         self.assertEqual(exits.tolist(), [0, 1, 1, 1])
+
+    def test_two_worlds_keep_one_consolidation_world(self):
+        sampler = RoleSampler(self.motion, self.challenging, 2, True)
+        self.assertEqual(sampler.n_acq, 1)
 
     def test_reject_unusable_groups(self):
         with self.assertRaisesRegex(ValueError, "mastered"):
