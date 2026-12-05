@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import dataclasses
 import json
 import math
 import os
@@ -233,7 +232,7 @@ import torch
 import torch.nn as nn
 
 from partymimic.buffer import ReplayBuffer
-from partymimic.dr import XiLayout
+from partymimic.dr import XiLayout, action_lag, apply_training_dr
 from partymimic.env import PHYSICS_DT, TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
@@ -261,25 +260,7 @@ if args.dr_torsion == "auto":
     args.dr_torsion = "0.002,0.02" if args.robot.startswith("rp1") else ""
 os.makedirs(args.log_dir, exist_ok=True)
 
-robot = get_robot(args.robot)
-if args.wrist_payload > 0:
-    robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_payload=args.wrist_payload,
-                                                              payload_p0=args.payload_p0))
-_rng = lambda s: tuple(float(x) for x in s.split(","))  # noqa: E731
-_dr = {}
-if args.dr_kp:
-    _groups = len(robot.robot_cfg().articulation.actuators)  # mjlab actuator groups; gains drawn per joint within each
-    _dr["pd_gain_scale"] = ((tuple(range(_groups)), _rng(args.dr_kp), _rng(args.dr_kd or args.dr_kp)),)
-if args.dr_solref:
-    _dr.update(solref_geoms=".*_collision", solref_timeconst=_rng(args.dr_solref), solref_dampratio=_rng(args.dr_dampratio))
-if args.dr_armature:
-    _dr["armature_range"] = _rng(args.dr_armature)
-if args.dr_damping:
-    _dr["damping_range"] = _rng(args.dr_damping)
-if args.dr_torsion:
-    _dr["torsion_range"] = _rng(args.dr_torsion)
-if _dr:
-    robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, static=True, **_dr))
+robot = apply_training_dr(get_robot(args.robot), vars(args))
 J = robot.num_joints
 kin = Kinematics(robot, dev)
 if args.terrain and not os.path.exists(os.path.join(args.motion_dir or robot.motion_dir, "terrain.json")):
@@ -312,7 +293,7 @@ widths = lambda s: tuple(int(x) for x in s.split(","))  # noqa: E731
 networks.RunningNorm.no_sync = True
 rotations.ELEMENTWISE = True
 
-ACT_LAG = widths(args.act_lag)
+ACT_LAG = action_lag(vars(args))
 wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay or ACT_LAG[1] > 0, hidden=widths(args.wm_hidden),
                 structured=args.wm_structured, dt=CONTROL_DT).to(dev)  # fmt: skip
 pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),

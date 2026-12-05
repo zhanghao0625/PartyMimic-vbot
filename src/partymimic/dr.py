@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import mujoco
@@ -74,6 +74,38 @@ class DomainRandCfg:
     reset_joint_pos: float = 0.1
     reset_joint_vel: float = 0.0
     """Half-ranges of the offsets from the reference state at episode start."""
+
+
+def _range(value: str) -> tuple[float, float]:
+    lo, hi = value.split(",")
+    return float(lo), float(hi)
+
+
+def action_lag(cfg: dict) -> tuple[int, int]:
+    """Command delay in physics substeps, stored as a comma-separated pair."""
+    lo, hi = cfg["act_lag"].split(",")
+    return int(lo), int(hi)
+
+
+def apply_training_dr(robot: RobotSpec, cfg: dict) -> RobotSpec:
+    """Apply the resolved training arguments (also stored in last.pt) to a RobotSpec."""
+    dr = robot.dr
+    if cfg["wrist_payload"] > 0:
+        dr = replace(dr, wrist_payload=cfg["wrist_payload"], payload_p0=cfg["payload_p0"])
+    static = {}
+    if cfg["dr_kp"]:
+        groups = len(robot.robot_cfg().articulation.actuators)
+        static["pd_gain_scale"] = ((tuple(range(groups)), _range(cfg["dr_kp"]),
+                                    _range(cfg["dr_kd"] or cfg["dr_kp"])),)
+    if cfg["dr_solref"]:
+        static.update(solref_geoms=".*_collision", solref_timeconst=_range(cfg["dr_solref"]),
+                      solref_dampratio=_range(cfg["dr_dampratio"]))
+    for key in ("armature", "damping", "torsion"):
+        if cfg["dr_" + key]:
+            static[key + "_range"] = _range(cfg["dr_" + key])
+    if static:
+        dr = replace(dr, static=True, **static)
+    return replace(robot, dr=dr)
 
 
 def _match(patterns: dict[str, float], names, default: float = 0.0) -> list[float]:

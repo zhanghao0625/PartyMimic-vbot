@@ -3,7 +3,9 @@
 import argparse
 import copy
 import itertools
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
@@ -105,14 +107,20 @@ class StageTests(unittest.TestCase):
         self.assertEqual(pace.reference.scale.item(), 1)
 
     def test_resume_checks_role_settings(self):
-        self.args.split = __file__
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.args.split = Path(tmp.name) / "split.json"
+        self.args.split.write_text('{"repeats": 5}')
         state = Stage(self.args, self.roles, self.actor, None).state_dict()
         settings = state["signature"]
         self.assertEqual(settings["acq_fraction"], 0.8)
         self.assertEqual((settings["hard_max"], settings["mastered_min"]), (4, 5))
-        h2 = {k: v for k, v in settings.items() if k != "acq_fraction"}
-        restored = Stage(self.args, self.roles, self.actor, {**state, "signature": h2})
+        restored = Stage(self.args, self.roles, self.actor, state)
         self.assertEqual(restored.signature, settings)
+        incomplete = settings.copy()
+        del incomplete["acq_fraction"]
+        with self.assertRaisesRegex(ValueError, "role settings"):
+            Stage(self.args, self.roles, self.actor, {**state, "signature": incomplete})
         for change in ({"acq_fraction": 0.6}, {"acq_fraction": 0.7}, {"hard_max": 3}, {"mastered_min": 4}):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "role settings"):
                 Stage(self.args, self.roles, self.actor, {**state, "signature": settings | change})

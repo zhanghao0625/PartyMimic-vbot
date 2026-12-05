@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import torch
 
+from ergmt.stage import signature
 from ergmt.stratify import evaluate, load_split, segments
 
 
@@ -29,8 +30,27 @@ class StratifyTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "split.json"
 
-    def write(self, clips):
-        self.path.write_text(json.dumps(dict(version=1, fps=50, repeats=5, clips=clips)))
+    def write(self, clips, repeats=5):
+        self.path.write_text(json.dumps(dict(version=1, fps=50, repeats=repeats, clips=clips)))
+
+    def test_trial_count_controls_roles_and_checkpoint(self):
+        args = SimpleNamespace(split=self.path, pace=True, star=True, num_envs=4096)
+        for n in (1, 4, 5, 10, 20, 21):
+            with self.subTest(repeats=n):
+                motion = library(100, 90, 80)
+                self.write([dict(c, successes=s) for c, s in zip(segments(motion), [0, n - 1, n])], n)
+                self.assertEqual(load_split(motion, self.path).tolist(), [True, True, False])
+                saved = signature(args)
+                self.assertEqual((saved["hard_max"], saved["mastered_min"]), (n - 1, n))
+
+    def test_bad_trial_count_is_rejected_before_install(self):
+        motion = library(100)
+        for n in (-1, 0, True, 5.0, "10", None):
+            with self.subTest(repeats=n):
+                self.write([dict(segments(motion)[0], successes=0)], n)
+                with self.assertRaisesRegex(ValueError, "repeats"):
+                    load_split(motion, self.path)
+                self.assertEqual(motion.names, ["clip0"])
 
     def test_segments_and_roles(self):
         motion = library(501, 502, 1001, 40)
@@ -80,7 +100,7 @@ class StratifyTest(unittest.TestCase):
                 if (self.f >= self.end).any() or not torch.equal(actions, self.f):
                     raise AssertionError("invalid frame or history")
                 # The shortest clip is last in the sorted batches. All its trials
-                # succeed, so accidentally counting padded trials would exceed five.
+                # succeed, so counting padded trials would exceed the requested number.
                 self.failed_eval |= self.motion.clip_id[self.f] == 2
                 self.f += 1
                 self.done_eval |= self.f == self.end
@@ -88,5 +108,11 @@ class StratifyTest(unittest.TestCase):
         motion.goal = lambda f, goals: f
         env = Simulation()
         env.motion = motion
-        counts = evaluate(env, lambda history, goal: history[:, -1, 0], history=3, goals=1)
-        self.assertEqual(counts, [5, 5, 0])
+
+        def policy(history, goal):
+            return history[:, -1, 0]
+
+        self.assertEqual(evaluate(env, policy, history=3, goals=1), [20, 20, 0])
+        for n in (1, 5, 10, 21):
+            with self.subTest(repeats=n):
+                self.assertEqual(evaluate(env, policy, history=3, goals=1, repeats=n), [n, n, 0])

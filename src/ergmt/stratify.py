@@ -1,4 +1,4 @@
-"""Extreme-RGMT §IV-C. Measure the frozen PartyMimic policy on virtual 10 s clips."""
+"""Extreme-RGMT §IV-C. Score 10 s clips with the frozen policy and training DR from its checkpoint."""
 
 from __future__ import annotations
 
@@ -17,8 +17,7 @@ if TYPE_CHECKING:
 
 FPS = 50  # §IV-C and PartyMimic's resampled MotionLib
 CLIP_FRAMES = 10 * FPS
-REPEATS = 5
-MASTERED = REPEATS  # Require all five trials to succeed (H2-5).
+DEFAULT_REPEATS = 20
 HEIGHT_LIMIT = 0.2  # m, §VI-A.1
 
 
@@ -53,11 +52,20 @@ def _install_clips(motion: MotionLib, clips: list[dict]) -> None:
     motion.bin_clip = motion.clip_id[motion.bin_start]
 
 
+def trial_count(data: dict) -> int:
+    """Each split requires all of its own trials to succeed for mastery."""
+    repeats = data.get("repeats")
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError("split repeats must be a positive integer")
+    return repeats
+
+
 def load_split(motion: MotionLib, path: str | Path) -> torch.Tensor:
     """Validate the entire partition before mutating motion. Return True for challenging clips."""
     data = json.loads(Path(path).read_text())
-    if data.get("version") != 1 or data.get("fps") != FPS or data.get("repeats") != REPEATS:
-        raise ValueError("expected a version 1, 50 Hz, five-rollout Extreme-RGMT split")
+    if data.get("version") != 1 or data.get("fps") != FPS:
+        raise ValueError("expected a version 1, 50 Hz Extreme-RGMT split")
+    repeats = trial_count(data)
     clips = segments(motion)
     records = data.get("clips")
     if not isinstance(records, list) or len(records) != len(clips):
@@ -67,20 +75,20 @@ def load_split(motion: MotionLib, path: str | Path) -> torch.Tensor:
         if not isinstance(record, dict) or any(record.get(k) != v for k, v in expected.items()):
             raise ValueError(f"split does not match the motion library at {expected}")
         successes = record.get("successes")
-        if type(successes) is not int or not 0 <= successes <= REPEATS:
+        if type(successes) is not int or not 0 <= successes <= repeats:
             raise ValueError(f"invalid success count at {expected}")
-        challenging.append(successes < MASTERED)
+        challenging.append(successes < repeats)
     _install_clips(motion, clips)
     return torch.tensor(challenging, device=motion.device, dtype=torch.bool)
 
 
 @torch.no_grad()
-def evaluate(env: TrackingSim, policy: torch.nn.Module, history: int, goals: int) -> list[int]:
-    """Five randomized trials from the first frame (§IV-C), bounded by the simulator batch size."""
+def evaluate(env: TrackingSim, policy: torch.nn.Module, history: int, goals: int, repeats: int = DEFAULT_REPEATS) -> list[int]:
+    """Randomized trials from the first frame (§IV-C), bounded by the simulator batch size."""
     motion = env.motion
     # Group similar durations to reduce padding. Adjacent trials use different simulator
     # worlds, including their startup-only domain randomization, within a batch.
-    order = motion.clip_len.argsort(descending=True).repeat_interleave(REPEATS)
+    order = motion.clip_len.argsort(descending=True).repeat_interleave(repeats)
     counts = torch.zeros(len(motion.names), device=env.device, dtype=torch.long)
     ids = torch.arange(env.N, device=env.device)
     for offset in range(0, len(order), env.N):
@@ -109,14 +117,18 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--batch_size", type=int, default=2048, help="maximum simultaneous simulation worlds")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS,
+                        help="randomized trials per clip (default: %(default)s); all must succeed for mastery")
     args = parser.parse_args()
     if args.batch_size < 1:
         parser.error("--batch_size must be positive")
+    if args.repeats < 1:
+        parser.error("--repeats must be a positive integer")
     if args.out.resolve() == args.ckpt.resolve():
         parser.error("--out must differ from --ckpt")
 
     from partymimic import networks
-    from partymimic.dr import XiLayout
+    from partymimic.dr import XiLayout, action_lag, apply_training_dr
     from partymimic.env import TrackingSim, make_sim
     from partymimic.kinematics import Kinematics
     from partymimic.mdp import MDP, RewardCfg
@@ -129,14 +141,13 @@ def main() -> None:
     cfg = ck["args"]
     if cfg.get("terrain"):
         parser.error("stratification currently supports flat-ground motion libraries")
-    robot = get_robot(cfg["robot"])
+    robot = apply_training_dr(get_robot(cfg["robot"]), cfg)
     kin = Kinematics(robot, device)
     motion = MotionLib.from_dir(args.motion_dir, robot, kin, device)
     motion.set_interface(cfg.get("interface", "joint"), robot.tracked_bodies, cfg.get("obs_err", "none"))
     clips = segments(motion)
     _install_clips(motion, clips)
-    # Match PartyMimic evaluate --dr_from self. Use the paper's root-height criterion
-    # instead of the default height + tilt criterion. Numerical failures still terminate.
+    # Stratification keeps its own height-only termination criterion.
     mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=device),
               XiLayout(robot, device).dim, robot.sensing, RewardCfg(term_height=HEIGHT_LIMIT, term_tilt=float("inf")))
     networks.AMP_DTYPE = torch.bfloat16 if cfg.get("amp") == "bf16" else None
@@ -149,19 +160,20 @@ def main() -> None:
     ).to(device)
     policy.load_state_dict(ck["pi"])
     policy.eval()
-    size = min(args.batch_size, len(clips) * REPEATS)
+    size = min(args.batch_size, len(clips) * args.repeats)
     env = TrackingSim(make_sim(robot), size, robot, motion, mdp, device, eval_mode=True, randomize=True)
-    counts = evaluate(env, policy, history, goals)
+    env.set_act_lag(*action_lag(cfg))
+    counts = evaluate(env, policy, history, goals, args.repeats)
     for clip, successes in zip(clips, counts, strict=True):
         clip["successes"] = successes
     result = dict(version=1, checkpoint=str(args.ckpt.resolve()), iteration=ck["iteration"], policy="pi",
-                  robot=robot.name, seed=args.seed, batch_size=size, fps=FPS, repeats=REPEATS,
-                  height_limit=HEIGHT_LIMIT, clips=clips)
+                  robot=robot.name, seed=args.seed, batch_size=size, fps=FPS, repeats=args.repeats,
+                  full_dr=True, height_limit=HEIGHT_LIMIT, clips=clips)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=args.out.parent, delete=False) as out:
         json.dump(result, out, ensure_ascii=False)
     Path(out.name).replace(args.out)
-    mastered = sum(s >= MASTERED for s in counts)
+    mastered = sum(s == args.repeats for s in counts)
     print(f"Mastered {mastered}, challenging {len(clips) - mastered}. Split saved to {args.out}")
 
 
