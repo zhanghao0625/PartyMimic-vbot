@@ -22,10 +22,11 @@ bash scripts/train.sh logs/native_resume --robot g1mj --motion_dir "$MOTIONS" \
 
 # E-RGMT 续训（80% 学习环境，20/20 掌握阈值），先生成分层清单
 PYTHONPATH=src "$PYTHON" -m ergmt.stratify \
-  --ckpt "$BASE" --motion_dir "$MOTIONS" --out "$SPLIT" --batch_size 2048 --seed 0
+  --ckpt "$BASE" --motion_dir "$MOTIONS" --out "$SPLIT" --batch_size 2048 --seed 0 --trials-per-seed 5
 
 bash scripts/train.sh logs/ergmt_111 --robot g1mj --motion_dir "$MOTIONS" \
-  --resume "$BASE" --pipeline --stratify --split "$SPLIT" --pace --star
+  --resume "$BASE" --pipeline --stratify --split "$SPLIT" --pace --star \
+  --split-refresh-interval 3000 --iterations 24000
 ```
 
 `--pipeline` 使用双卡，单卡时省略。测评使用一张卡。所有消融组使用同一个第一阶段模型、训练动作库、
@@ -53,12 +54,25 @@ bash scripts/train.sh logs/ergmt_111 --robot g1mj --motion_dir "$MOTIONS" \
 
 第二阶段替代原有的 `--fail_reset` 和 `--div_k` 分布，与 LP 分配互斥。分层适用于平地动作库。
 
+## G1 全量离线动态分层
+
+上例从 12K 的 T3 清单开始。在 15K、18K、21K，训练暂停，用当前测评策略（默认 EMA Actor）逐段复测整个训练库，再继续训练。24K 保存模型，供单独进行最终测评。间隔按进入第二阶段的迭代数起算，最多刷新三次。省略 `--split-refresh-interval` 即使用固定分层。
+
+- 每次刷新复用初次分层的评分配置，包括 T3 阈值、域随机化、动作延迟、并行仿真环境数、随机种子和每个种子的回放次数。上例使用种子 0、1、2、3，每个种子回放 5 次。20/20 成功进入掌握集，其余进入学习集。每次刷新都允许动作在两组间移动。
+- 初次分层和刷新使用同一个评分入口，都在当前进程可见的第一张 GPU（`cuda:0`）上评分。每段从首帧回放，成功次数按初始清单顺序保存。并行仿真环境数由生成初始清单时的 `--batch_size` 决定。每次刷新将逐段成功次数和评分日志写入 `refresh_<迭代数>/`。
+- 刷新后，新重置的环境按最新分组采样。本次训练继续使用原优化器、回放缓冲和 12K 的冻结 PACE 教师，STAR 从新的分组重建优先池。刷新边界会保存可续训的 `last.pt`。评分中断后从它恢复，会先补做该次刷新。
+
+### 可选的训练局部误差终止
+
+在上面的训练命令末尾添加 `--local-term 0.45`。每个控制帧计算 14 个跟踪点的平均位置误差：两侧分别减去自身根位置，参考姿态再与机器人偏航对齐。真实轨迹在误差严格大于 0.45 m 时终止，想象轨迹使用宽度为 0.02 m 的平滑终止。该选项默认关闭，只作用于二阶段训练。离线分层使用 T3 规则，最终测评使用原测评口径。
+
 ## 论文核对与实现选择
 
 - **分层，§IV-C、§VI-A.1**。按 50 Hz 的重采样结果建立 10 秒虚拟片段，保留短尾，单独剩下的一帧并入前段。
-  每片从首帧开始回放，自动继承第一阶段 checkpoint 中的训练域随机化和动作延迟。分层仍按根部高度误差超过 0.2 m 或数值异常判失败，独立测评不受影响。
+  每片从首帧开始回放，自动继承第一阶段 checkpoint 中的训练域随机化和动作延迟。
+  分层按根部高度误差超过 0.20 m、躯干竖直投影差的绝对值超过 0.6，或数值异常判失败。
   `--repeats` 默认 20 次，可指定任意正整数。全部回放成功才进入巩固集，其余进入学习集。
-  清单保存源名称、相对起始帧、长度、回放次数和成功次数。
+  清单保存分层阈值、源名称、相对起始帧、长度、回放次数和成功次数。
   分层训练需存在足够长的困难片段，启用 PACE 还需存在已掌握片段。
 - **重置，式 12–13**。沿用 1 秒 bin，学习组在离开时间段或回合结束时统计失败率。
   该论文未给出的参数取 EMA 新样本系数 0.1、上限 1、均匀基线 0.1。无失败记录时均匀采样。
@@ -80,11 +94,11 @@ bash scripts/train.sh logs/ergmt_111 --robot g1mj --motion_dir "$MOTIONS" \
 ## 恢复与测试
 
 已有清单沿用生成时的回放次数，成功次数等于回放次数才算掌握。
-更改回放次数或训练 DR 时，先用原生第一阶段断点重新分层，再从该断点启动第二阶段。
+更改分层终止条件、回放次数或训练 DR 时，先用原生第一阶段断点重新分层，再从该断点启动第二阶段。
 
 同一组续训时改用 `--resume logs/ergmt_111/last.pt`，从该存档恢复原冻结参考策略。
 若中断后要继续到原计划的第 24,000 步，显式指定 `--iterations 24000`。保持开关、清单内容、环境数和动作库一致。完整断点保存冻结策略、比例 EMA、
-优化器和 bin 统计。回放及优先池由新采集数据重建。中间的策略快照用于测评。
+优化器和 bin 统计。动态分层还保存当前分组、起始步和上次刷新步，续训时传入相同的分层间隔及局部阈值。回放及优先池由新采集数据重建。中间的策略快照用于测评。
 
 ```bash
 PYTHONPATH=src "$PYTHON" -m unittest discover -s test -v
@@ -96,4 +110,11 @@ PYTHONPATH=src "$PYTHON" -m unittest discover -s test -v
 
 上例从原生模型续训，每组运行 8 次更新，全开组再从断点继续 8 次，输出存放于临时目录。
 将 `--resume` 换成 `--init` 可验证仅载入网络的路径。
+
+动态分层测试使用小动作库及其 T3 清单，做 3 次全量刷新，同时检查局部误差终止和断点恢复。
+
+```bash
+"$PYTHON" test/gpu_smoke.py --resume "$BASE" --motion_dir "$MOTIONS" --split "$SPLIT" --pipeline --dynamic
+```
+
 分层成功率和训练日志中的终止比例口径不同。比较策略时应固定清单，分别复测已掌握集、困难集及独立测评集。

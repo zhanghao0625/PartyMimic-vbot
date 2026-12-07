@@ -102,6 +102,14 @@ def _bin_ema(stat: torch.Tensor, bins: torch.Tensor, x: torch.Tensor, old: float
     return torch.where(cnt > 0, old * stat + (1 - old) * sums / cnt.clamp(min=1), stat)
 
 
+def local_termination(error, threshold, term, timeout, bad):
+    """Return the combined failure flag and counts over all episode ends, including timeouts."""
+    local = (error > threshold) & ~bad
+    independent = local & ~(term | timeout)
+    combined = term | local
+    return combined, torch.stack((local.sum(), independent.sum(), (combined | timeout).sum()))
+
+
 class TrackingSim:
     """Batched motion-tracking simulator for the robot of ``robot``."""
 
@@ -122,6 +130,8 @@ class TrackingSim:
         self.J = robot.num_joints
         self.spec = robot
         self.motion, self.mdp, self.gamma = motion, mdp, gamma
+        if mdp.cfg.local_term is not None:
+            self.local_counts = torch.zeros(3, dtype=torch.long, device=device)
         self.eval_mode = eval_mode
         self.randomize = (not eval_mode) if randomize is None else randomize
         self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
@@ -499,6 +509,9 @@ class TrackingSim:
         term = term | bad
         clip_end = self.motion.clip_end[self.motion.clip_id[f]]
         timeout = (f1 >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
+        if self.mdp.cfg.local_term is not None:
+            term, counts = local_termination(terms["local_error"], self.mdp.cfg.local_term, term, timeout, bad)
+            self.local_counts.add_(counts)
         done = term | timeout
         out = {
             "s": s, "a": a.clone(), "a_prev": a_prev, "f": f, "s1": s1, "r": r,

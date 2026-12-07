@@ -34,7 +34,8 @@ class StratifyTest(unittest.TestCase):
         self.path.write_text(json.dumps(dict(version=1, fps=50, repeats=repeats, clips=clips)))
 
     def test_trial_count_controls_roles_and_checkpoint(self):
-        args = SimpleNamespace(split=self.path, pace=True, star=True, num_envs=4096)
+        args = SimpleNamespace(split=self.path, pace=True, star=True, num_envs=4096,
+                               split_refresh_interval=None, local_term=None)
         for n in (1, 4, 5, 10, 20, 21):
             with self.subTest(repeats=n):
                 motion = library(100, 90, 80)
@@ -116,3 +117,13 @@ class StratifyTest(unittest.TestCase):
         for n in (1, 5, 10, 21):
             with self.subTest(repeats=n):
                 self.assertEqual(evaluate(env, policy, history=3, goals=1, repeats=n), [n, n, 0])
+
+        class IncompleteSimulation(Simulation):
+            def step(self, actions):
+                super().step(actions)
+                self.done_eval.zero_()
+
+        incomplete = IncompleteSimulation()
+        incomplete.motion = motion
+        with self.assertRaisesRegex(RuntimeError, "final frame"):
+            evaluate(incomplete, policy, history=3, goals=1, repeats=1)

@@ -3,6 +3,7 @@
 import argparse
 import copy
 import itertools
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +13,7 @@ import torch
 from torch import nn
 
 from ergmt.pace import Pace
+from ergmt.sampler import RoleSampler
 from ergmt.stage import Stage, add_arguments, entering_stage, iteration_target, validate
 
 
@@ -43,7 +45,7 @@ class StageTests(unittest.TestCase):
         torch.manual_seed(31)
         self.actor = Actor()
         self.args = SimpleNamespace(num_envs=5, pi_batch=32, star=True, pace=True, split=None,
-                                    horizon=4, gamma=0.99, lam=0.95)
+                                    split_refresh_interval=None, local_term=None, horizon=4, gamma=0.99, lam=0.95)
         self.roles = SimpleNamespace(n_acq=4, difficulty=lambda _: torch.tensor([0.5, 1.5]))
         self.motion = SimpleNamespace(clip_id=torch.zeros(100, dtype=torch.long),
                                       clip_end=torch.tensor([99]), frame_bin=torch.arange(100))
@@ -87,6 +89,13 @@ class StageTests(unittest.TestCase):
             validate(parser.parse_args(["--stratify"]))
         with self.assertRaises(ValueError):
             validate(parser.parse_args(["--split", "stale.json"]))
+        for flags in (["--split-refresh-interval", "3000"],
+                      ["--stratify", "--split", "partition.json", "--split-refresh-interval", "0"],
+                      ["--local-term", "0.45"], ["--ergmt", "--local-term", "inf"],
+                      ["--ergmt", "--local-term", "nan"], ["--ergmt", "--local-term", "0"]):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                validate(parser.parse_args(flags))
+        self.assertTrue(validate(parser.parse_args(["--ergmt", "--local-term", "0.45"])))
         parser.set_defaults(init=None)
         with self.assertRaises(ValueError):
             validate(parser.parse_args(["--pace"]))
@@ -144,6 +153,44 @@ class StageTests(unittest.TestCase):
         self.args.star = False
         with self.assertRaises(ValueError):
             Stage(self.args, self.roles, self.actor, state)
+
+    def test_refresh_schedule_partition_and_anchor_survive_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.args.split = Path(tmp) / "split.json"
+            self.args.split.write_text(json.dumps(dict(version=1, fps=50, repeats=20, policy="pi", full_dr=True, seed=0, batch_size=128,
+                                                       height_limit=0.20, tilt_limit=0.6)))
+            self.args.split_refresh_interval = 3000
+            self.args.local_term = 0.45
+            motion = SimpleNamespace(clip_start=torch.tensor([0, 10]), clip_end=torch.tensor([9, 19]),
+                                     bin_start=torch.tensor([0, 10]), bin_clip=torch.arange(2),
+                                     clip_len=torch.tensor([10, 10]))
+            initial = torch.tensor([True, False])
+            changed = ~initial
+
+            def make(state, start):
+                roles = RoleSampler(motion, initial, 5, True, refreshable=True)
+                return Stage(self.args, roles, Actor(), state, start_it=start)
+
+            stage = make(None, 12000)
+            self.assertEqual([i for i in range(12000, 24001) if stage.refresh_due(i)], [15000, 18000, 21000])
+            ref = stage.pace.reference.linear.weight.clone()
+            stage.pool, stage.priority_count = object(), 3
+            stage.apply_refresh(changed, 15000)
+            self.assertIsNone(stage.pool)
+            self.assertEqual(stage.priority_count, 0)
+            saved = stage.state_dict()
+            restored = make(saved, 17000)
+            self.assertTrue(torch.equal(restored.roles.acquisition, changed))
+            self.assertTrue(torch.equal(restored.pace.reference.linear.weight, ref))
+            with self.assertRaisesRegex(ValueError, "no split refresh"):
+                restored.apply_refresh(initial, 15000)
+            restored.apply_refresh(initial, 18000)
+            self.assertTrue(torch.equal(saved["partition"]["challenging"], changed))
+            self.assertTrue(restored.refresh_due(21000))
+            self.assertFalse(restored.refresh_due(24000))
+            self.args.local_term = None
+            with self.assertRaisesRegex(ValueError, "settings"):
+                make(saved, 17000)
 
     def test_acquisition_excludes_consolidation_and_short_tails(self):
         self.args.star = False

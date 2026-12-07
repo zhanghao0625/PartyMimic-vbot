@@ -23,7 +23,8 @@ class RoleSampler:
     acquisition environments are present. Clip ends in MotionLib are inclusive.
     """
 
-    def __init__(self, motion: MotionLib, challenging: torch.Tensor | None, num_envs: int, pace: bool):
+    def __init__(self, motion: MotionLib, challenging: torch.Tensor | None, num_envs: int, pace: bool,
+                 *, refreshable: bool = False):
         if num_envs < 1 or (pace and num_envs < 2):
             raise ValueError("At least one environment is required, and PACE needs at least two environments")
         self.n_acq = min(num_envs - 1, round(num_envs * ACQ_FRACTION)) if pace else num_envs
@@ -39,9 +40,10 @@ class RoleSampler:
             self.acquisition = usable & challenging
             mastered = usable & ~challenging
 
-        self.mastered = mastered.nonzero(as_tuple=True)[0] if pace else None
-        if pace and self.mastered.numel() == 0:
+        if pace and not mastered.any():
             raise ValueError("PACE requires at least one mastered clip with a valid transition")
+        self.mastered_ids = mastered.nonzero(as_tuple=True)[0] if pace and not refreshable else None
+        self.mastered_weights = mastered.float() if pace and refreshable else None
 
         # Exclude a final bin containing only the clip's terminal frame. Sampling
         # it and clamping to the previous bin would corrupt reset statistics.
@@ -49,9 +51,29 @@ class RoleSampler:
         next_start = torch.cat((motion.bin_start[1:], clip_end[-1:]))
         self.bin_end = torch.minimum(next_start, clip_end)  # exclusive for reset frames
         self.active = self.acquisition[motion.bin_clip] & (motion.bin_start < self.bin_end)
-        self.num_bins = int(self.active.sum().item())
+        self.num_bins = self.active.sum() if refreshable else int(self.active.sum())
         if self.num_bins == 0:
             raise ValueError("acquisition requires at least one clip with a valid transition")
+
+    def update_split(self, challenging: torch.Tensor, horizon: int) -> None:
+        """Install a complete refreshed partition in the tensors used by captured graphs."""
+        m = self.motion
+        if challenging.dtype != torch.bool or challenging.shape != self.acquisition.shape:
+            raise ValueError("challenging must contain one boolean per motion clip")
+        challenging = challenging.to(self.acquisition.device)
+        usable = m.clip_start < m.clip_end
+        acquisition = usable & challenging
+        if not (acquisition & (m.clip_len > horizon)).any():
+            raise ValueError("refreshed acquisition has no clip that supports the imagination horizon")
+        mastered = usable & ~challenging
+        if self.mastered_weights is not None and not mastered.any():
+            raise ValueError("refreshed PACE partition contains no usable mastered clip")
+        active = acquisition[m.bin_clip] & (m.bin_start < self.bin_end)
+        self.acquisition.copy_(acquisition)
+        self.active.copy_(active)
+        self.num_bins.copy_(active.sum())
+        if self.mastered_weights is not None:
+            self.mastered_weights.copy_(mastered)
 
     def exits(self, frames: torch.Tensor, done: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Eq. 12: count a failure or a successful exit once per visited bin."""
@@ -80,9 +102,13 @@ class RoleSampler:
         m = self.motion
         bins = torch.multinomial(self.difficulty(bin_fail), n, replacement=True)
         start, end = m.bin_start[bins], self.bin_end[bins]
-        if self.mastered is not None:
-            # Fixed shapes for CUDA Graph replay, even when only some environments reset.
-            clips = self.mastered[torch.randint(self.mastered.numel(), (n,), device=env_ids.device)]
+        if self.mastered_weights is not None:
+            clips = torch.multinomial(self.mastered_weights, n, replacement=True)
+        elif self.mastered_ids is not None:
+            clips = self.mastered_ids[torch.randint(self.mastered_ids.numel(), (n,), device=env_ids.device)]
+        else:
+            clips = None
+        if clips is not None:
             acquire = env_ids < self.n_acq
             start = torch.where(acquire, start, m.clip_start[clips])
             end = torch.where(acquire, end, m.clip_end[clips])

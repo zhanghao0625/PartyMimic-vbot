@@ -276,7 +276,7 @@ layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
 _rc, _s = RewardCfg(), args.std_scale
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
-          RewardCfg(body_pos_std=_rc.body_pos_std * _s, body_ori_std=_rc.body_ori_std * _s,
+          RewardCfg(local_term=args.local_term, body_pos_std=_rc.body_pos_std * _s, body_ori_std=_rc.body_ori_std * _s,
                     root_pos_std=_rc.root_pos_std * _s, root_ori_std=_rc.root_ori_std * _s,
                     w_wrist=args.wrist_kernel,
                     wrist_std=args.wrist_std or _rc.body_pos_std * _s * args.wrist_std_mult,
@@ -428,6 +428,24 @@ def dr_surgery(ck: dict) -> dict:
     return ck
 
 
+def _save_atomic(obj, path):
+    torch.save(obj, path + ".tmp")
+    os.replace(path + ".tmp", path)
+
+
+def refresh_partition(step, policy_state):
+    from ergmt.reclassify import refresh_counts
+
+    counts = refresh_counts(step, policy_state, args, args.motion_dir or robot.motion_dir)
+    repeats = expansion.signature["mastered_min"]
+    hard = counts < repeats
+    before = roles.acquisition.cpu()
+    expansion.apply_refresh(hard, step)
+    print(f"Offline split at {step}: {len(counts)} clips x {repeats} trials, "
+          f"{int(hard.sum())} acquisition, {int((~hard).sum())} mastered; "
+          f"{int((before & ~hard).sum())} newly mastered, {int((~before & hard).sum())} newly challenging", flush=True)
+
+
 stage_state = None
 RESUME_CTRL = {}
 checkpoint_path = args.resume or args.init
@@ -463,10 +481,15 @@ if ck is not None:
         start_it, wall_offset, sim_steps = ck["iteration"], ck["wall_time"], ck["sim_steps"]
 
 args.iterations = stage.iteration_target(args.iterations, start_it, stage_enabled)
-expansion = stage.Stage(args, roles, pi_l, stage_state) if stage_enabled else None
+expansion = stage.Stage(args, roles, pi_l, stage_state, start_it=start_it) if stage_enabled else None
 if args.pace and stage_state is None:
     # PACE starts from the checkpoint's evaluation policy, even when EMA is disabled.
     expansion.pace.reference.load_state_dict(ck["pi"])
+if expansion and expansion.refresh_due(start_it):
+    # last.pt was saved at the boundary before a worker finished. Retry before collecting any new data.
+    refresh_partition(start_it, ck["pi"])
+    ck["ergmt"] = expansion.state_dict()
+    _save_atomic(ck, os.path.join(args.log_dir, "last.pt"))
 del ck, stage_state
 with open(os.path.join(args.log_dir, "args.json"), "w") as config_file:
     json.dump(vars(args), config_file, indent=2)
@@ -523,6 +546,9 @@ def _imag_goals(f):
 
 
 def _reward_term(S, f, a, a_prev):
+    if args.local_term is not None:
+        reward, terms = mdp.reward(S, f, a, a_prev, terms=True, w_contact=args.contact_reward)
+        return reward, mdp.soft_termination(S, f, local_error=terms["local_error"])
     return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward), mdp.soft_termination(S, f)
 
 
@@ -1317,6 +1343,7 @@ header = (
     + (",v_sat" if args.v_clip > 0 else "")
     + (",al_ent,al_top1,al_n_on,al_n_cool,al_noise" if ALLOC is not None else "")
     + ("".join("," + key for key in expansion.metrics()) if expansion else "")
+    + (",local_term_frac,local_only_frac" if args.local_term is not None else "")
 )
 # Append only when continuing a run with the same columns.
 if os.path.exists(log_path):
@@ -1339,11 +1366,6 @@ CKPT_POOL, CKPT_PENDING = ThreadPoolExecutor(max_workers=1), []
 def ckpt_wait(drain=False):
     while CKPT_PENDING and (drain or CKPT_PENDING[0].done() or len(CKPT_PENDING) > 2):
         CKPT_PENDING.pop(0).result()
-
-
-def _save_atomic(obj, path):
-    torch.save(obj, path + ".tmp")
-    os.replace(path + ".tmp", path)
 
 
 t_start = time.time() - wall_offset
@@ -1451,6 +1473,9 @@ for it in range(start_it, args.iterations):
         if AL_DIAG is not None:
             extra += [AL_DIAG[k] for k in ("ent", "top1", "n_learn", "n_stuck", "noise")]
         stage_metrics = expansion.metrics() if expansion else {}
+        if args.local_term is not None:
+            local, only, ended = env.local_counts.tolist()
+            stage_metrics.update(local_term_frac=local / max(ended, 1), local_only_frac=only / max(ended, 1))
         extra.extend(stage_metrics.values())
         log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
         deadline = args.lr_decay_by > 0 and it + 1 >= args.lr_decay_by
@@ -1477,7 +1502,8 @@ for it in range(start_it, args.iterations):
     if timed:
         next_ckpt_s += args.ckpt_minutes * 60
     final_ck = it + 1 == args.iterations or out_of_time
-    if not final_ck and ((it + 1) % args.ckpt_every == 0 or timed or it + 1 in CKPT_AT):
+    refresh = expansion is not None and expansion.refresh_due(it + 1)
+    if not final_ck and not refresh and ((it + 1) % args.ckpt_every == 0 or timed or it + 1 in CKPT_AT):
         sd = pi_avg.module.state_dict() if pi_avg is not None else pi_l.state_dict()
         small = {"pi": {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}, "iteration": it + 1,
                  "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
@@ -1485,7 +1511,7 @@ for it in range(start_it, args.iterations):
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
         ckpt_wait()
         CKPT_PENDING.append(CKPT_POOL.submit(_save_atomic, small, path))
-    elif (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations or timed or out_of_time:
+    elif final_ck or refresh:
         ck = {"wm": wm.state_dict(), "pi": pi_avg.module.state_dict() if pi_avg is not None else pi_l.state_dict(), "pi_live": pi_l.state_dict(), "critic": critic.state_dict(),
               "opt_wm": opt_wm.state_dict(),
               "opt_pi": opt_pi.state_dict(), "opt_v": opt_v.state_dict(), "iteration": it + 1,
@@ -1499,12 +1525,21 @@ for it in range(start_it, args.iterations):
         if expansion:
             ck["ergmt"] = expansion.state_dict()
         last = os.path.join(args.log_dir, "last.pt")
-        torch.save(ck, last + ".tmp")
-        os.replace(last + ".tmp", last)
+        _save_atomic(ck, last)
+        if refresh:
+            # A failed or interrupted worker can be retried from this exact optimizer/EMA checkpoint.
+            refresh_partition(it + 1, ck["pi"])
+            if args.pipeline and args.star:
+                # Learner difficulty reads these tensors; replay messages only carry bin_fail.
+                learner_roles.active.copy_(roles.active)
+                learner_roles.num_bins.copy_(roles.num_bins)
+            ck["ergmt"] = expansion.state_dict()
+            ck["wall_time"] = time.time() - t_start
+            _save_atomic(ck, last)
         small = {k: ck[k] for k in ("pi", "pi_live", "wm", "iteration", "wall_time", "sim_steps", "args", "saved_at")}
         path = os.path.join(args.log_dir, f"ckpt_{it + 1:06d}.pt")
-        torch.save(small, path + ".tmp")
-        os.replace(path + ".tmp", path)
+        _save_atomic(small, path)
+        del ck, small
     if out_of_time:
         print(f"time budget of {args.max_hours} h reached at it {it + 1}", flush=True)
         break

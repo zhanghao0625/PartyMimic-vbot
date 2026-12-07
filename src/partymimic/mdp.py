@@ -75,6 +75,7 @@ class RewardCfg:
     contact_floor: bool = False
     """--contact_floor: the contact reward's simulated contact indicator against the clip's own foot floor (as the
     reference's), not the fixed CONTACT_Z (the RP1 standing ankle origin sits at 4.2-4.7 cm, LAFAN1 at 6-7 cm)."""
+    local_term: float | None = None  # single-frame mean root-relative body distance (m)
 
 
 def flatten_state(S) -> torch.Tensor:
@@ -180,7 +181,8 @@ class MDP:
         dR = yaw_mat(mm3(R, rR.transpose(-1, -2)))
         anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
         mbp, mbR, mbv, mbw = m.bodies(f)
-        ref_bp = anchor.unsqueeze(-2) + mv3(dR.unsqueeze(-3), mbp - rp.unsqueeze(-2))
+        ref_offset = mv3(dR.unsqueeze(-3), mbp - rp.unsqueeze(-2))
+        ref_bp = anchor.unsqueeze(-2) + ref_offset
         ref_bR = mm3(dR.unsqueeze(-3), mbR)
         e_pos = ((ref_bp - bp) ** 2).sum(-1).mean(-1)
         e_ori = rot_angle_sq(ref_bR, bR).mean(-1)
@@ -237,7 +239,7 @@ class MDP:
             r_contact = (1 - (c_sim - c_ref) ** 2) + c_ref * torch.exp(-slip / 0.3**2)
             r = r + w_contact * r_contact.mean(-1) * CONTROL_DT
         if terms:
-            return r, {
+            info = {
                 "track": r_track * CONTROL_DT,
                 "e_body_pos": e_pos,
                 "e_body_ori": e_ori,
@@ -245,6 +247,9 @@ class MDP:
                 "action_rate": r_rate,
                 "joint_limit": r_lim,
             }
+            if c.local_term is not None:
+                info["local_error"] = (bp - p.unsqueeze(-2) - ref_offset).norm(dim=-1).mean(dim=-1)
+            return r, info
         return r
 
     def termination(self, S, f) -> torch.Tensor:
@@ -254,13 +259,16 @@ class MDP:
         e_tilt = (rR[..., 2, 2] - R[..., 2, 2]).abs()
         return (e_z > self.cfg.term_height) | (e_tilt > self.cfg.term_tilt)
 
-    def soft_termination(self, S, f, tz: float = 0.02, tt: float = 0.04) -> torch.Tensor:
+    def soft_termination(self, S, f, tz: float = 0.02, tt: float = 0.04, *, local_error=None) -> torch.Tensor:
         """Differentiable termination probability for imagined rollouts."""
         p, R = S[0], S[1]
         rp, rR = self.motion.root_p[f], self.motion.root_R[f]
         e_z = (rp[..., 2] - p[..., 2]).abs()
         e_tilt = (rR[..., 2, 2] - R[..., 2, 2]).abs()
         alive = (1 - torch.sigmoid((e_z - self.cfg.term_height) / tz)) * (1 - torch.sigmoid((e_tilt - self.cfg.term_tilt) / tt))
+        if self.cfg.local_term is not None:
+            # The extra position gate uses the same 2 cm transition width as height.
+            alive = alive * (1 - torch.sigmoid((local_error - self.cfg.local_term) / tz))
         return 1 - alive
 
     def critic_features(self, S, f, xi) -> torch.Tensor:
